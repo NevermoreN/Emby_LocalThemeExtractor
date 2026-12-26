@@ -100,4 +100,25 @@ public class LteOptions : EditableOptionsBase
 	[MaxValue(320)]
 	public int AudioBitrateKbps { get; set; } = 192;
 
+	public void Normalize()
+	{
+		MaxParallelism = Clamp(MaxParallelism, 1, 8);
+		ThrottleSeconds = Clamp(ThrottleSeconds, 0, 60);
+		TvPreferSeasonNumber = Clamp(TvPreferSeasonNumber, 0, 99);
+		TvPreferEpisodeNumber = Clamp(TvPreferEpisodeNumber, 1, 99);
+		TvMinIntroSeconds = Clamp(TvMinIntroSeconds, 5, 120);
+		MovieCreditsLookbackSeconds = Clamp(MovieCreditsLookbackSeconds, 60, 1800);
+		MovieMinCreditsSeconds = Clamp(MovieMinCreditsSeconds, 10, 300);
+		MovieFallbackWindowSeconds = Clamp(MovieFallbackWindowSeconds, 30, 300);
+		AudioBitrateKbps = Clamp(AudioBitrateKbps, 64, 320);
+		HwDecoderName = string.IsNullOrWhiteSpace(HwDecoderName)
+			? "nvdec"
+			: HwDecoderName.Trim().ToLowerInvariant();
+	}
+
+	private static int Clamp(int value, int min, int max)
+	{
+		return value < min ? min : value > max ? max : value;
+	}
+
 }

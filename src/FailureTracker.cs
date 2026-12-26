@@ -22,10 +22,11 @@ namespace LocalThemeExtractor
         private readonly ConcurrentDictionary<string, int> _failures;
         private readonly object _saveLock = new object();
 
-        public FailureTracker(int maxRetries = 3)
+        public FailureTracker(int maxRetries = 3, string dataPath = null)
         {
             _maxRetries = maxRetries;
-            _filePath = Path.Combine("/config/data", FileName);
+            string root = string.IsNullOrWhiteSpace(dataPath) ? "/config/data" : dataPath;
+            _filePath = Path.Combine(root, FileName);
             _failures = Load();
         }
 
@@ -56,7 +57,7 @@ namespace LocalThemeExtractor
                 Save();
         }
 
-        // ── Persistence (simple line-based JSON) ─────────────────────────
+        // ── Persistence (small JSON array, with legacy line compatibility) ─
 
         private ConcurrentDictionary<string, int> Load()
         {
@@ -65,14 +66,16 @@ namespace LocalThemeExtractor
 
             try
             {
-                foreach (string line in File.ReadAllLines(_filePath))
+                string contents = File.ReadAllText(_filePath);
+                foreach (Match entry in Regex.Matches(contents, "\\{[^{}]*\\}"))
                 {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-                    var keyMatch = Regex.Match(line, "\"key\"\\s*:\\s*\"([^\"]+)\"");
-                    var countMatch = Regex.Match(line, "\"count\"\\s*:\\s*(\\d+)");
+                    var keyMatch = Regex.Match(entry.Value, "\"key\"\\s*:\\s*\"([^\"]+)\"");
+                    var countMatch = Regex.Match(entry.Value, "\"count\"\\s*:\\s*(\\d+)");
                     if (keyMatch.Success && countMatch.Success)
                     {
-                        string key = keyMatch.Groups[1].Value;
+                        string key = keyMatch.Groups[1].Value
+                            .Replace("\\\"", "\"")
+                            .Replace("\\\\", "\\");
                         int count = int.Parse(countMatch.Groups[1].Value);
                         result[key] = count;
                     }
@@ -94,8 +97,27 @@ namespace LocalThemeExtractor
                         string escaped = kv.Key.Replace("\\", "\\\\").Replace("\"", "\\\"");
                         lines.Add(string.Format("{{\"key\":\"{0}\",\"count\":{1}}}", escaped, kv.Value));
                     }
-                    Directory.CreateDirectory(Path.GetDirectoryName(_filePath));
-                    File.WriteAllLines(_filePath, lines);
+                    string directory = Path.GetDirectoryName(_filePath);
+                    if (!string.IsNullOrEmpty(directory))
+                        Directory.CreateDirectory(directory);
+
+                    string tempPath = _filePath + ".tmp." + Guid.NewGuid().ToString("N");
+                    try
+                    {
+                        File.WriteAllText(tempPath, "[" + string.Join(",", lines) + "]");
+                        if (File.Exists(_filePath))
+                            File.Replace(tempPath, _filePath, null);
+                        else
+                            File.Move(tempPath, _filePath);
+                    }
+                    finally
+                    {
+                        try
+                        {
+                            if (File.Exists(tempPath)) File.Delete(tempPath);
+                        }
+                        catch { }
+                    }
                 }
                 catch { }
             }

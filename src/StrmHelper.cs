@@ -15,8 +15,16 @@ internal static class StrmHelper
 		{
 			try
 			{
-				string text = File.ReadAllText(itemPath).Trim();
-				return string.IsNullOrEmpty(text) ? null : text;
+				foreach (string rawLine in File.ReadAllLines(itemPath))
+				{
+					string text = rawLine.Trim();
+					if (text.Length == 0 || text.StartsWith("#", StringComparison.Ordinal))
+						continue;
+					if (text.IndexOfAny(new[] { '\r', '\n', '\0', '\"' }) >= 0)
+						return null;
+					return text;
+				}
+				return null;
 			}
 			catch
 			{

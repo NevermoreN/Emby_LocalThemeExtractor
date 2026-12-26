@@ -15,17 +15,17 @@
 ## 特性
 
 - **零外部依赖**：仅使用 Emby 自带的 ffmpeg，不需要网络下载，不依赖 SkiaSharp 或任何图像库
-- **内存管道处理**：ffmpeg 通过 `pipe:1` 输出到内存，无中间临时文件
-- **带宽优化**：使用 `-map 0:a:0` 仅读取音频流，对网盘/CloudDrive FUSE 挂载大幅节省流量
+- **安全文件写入**：ffmpeg 直接输出到同目录临时文件，完成后原子替换 `theme.mp3`，避免覆盖过程中留下半文件
+- **带宽优化**：使用 `-map 0:a:<可解码音轨>` 仅读取选定音频流，对网盘/CloudDrive FUSE 挂载减少无关读取
 - **三级检测策略**：silencedetect（~2MB）→ blackdetect（~200MB）→ 固定窗口（0 额外 I/O）
 - **GPU 加速**：blackdetect 支持 nvdec / vaapi / videotoolbox / dxva2
 - **只读文件系统感知**：自动检测并跳过不可写的挂载点，避免浪费检测流量
-- **失败持久化记录**：失败计数保存到 `/config/data/lte-failures.json`，跨任务运行保留
+- **失败持久化记录**：失败计数保存到 Emby 的 DataPath 下 `lte-failures.json`，跨任务运行保留
 - **支持 .strm 文件**：自动解析 strm 内容获取实际媒体路径
 - **多媒体库选择**：GenericEdit UI 界面，支持多选媒体库
 - **完成后自动扫库**：本次有新写出 theme.mp3 时自动触发媒体库扫描，Emby 立即登记新主题曲（空跑不扫）
-- **48 kHz 输出**：MP3 保持影视音轨原生的 48 kHz 采样率，不再降到 44.1 kHz
-- **自动避开不可解码音轨**：国产 4K WEB-DL 常把菁彩声（Audio Vivid / av3a）放在第一条音轨，ffmpeg 无法解码；插件用 ffprobe 探测后自动改选第一条可解码的轨（DTS/EAC3/AAC 等）
+- **48 kHz 输出**：MP3 统一输出为 48 kHz，避免影视音频被降到 44.1 kHz
+- **自动避开不可解码音轨**：国产 4K WEB-DL 常把菁彩声（Audio Vivid / av3a）放在第一条音轨，ffmpeg 无法解码；插件用 ffprobe 探测后自动改选第一条可解码的轨（DTS/EAC3/AAC 等），同一项任务内复用探测结果
 
 ## 安装
 
@@ -87,7 +87,7 @@
 
 ## 失败重试机制
 
-失败记录保存在 `/config/data/lte-failures.json`，跨任务运行保留。
+失败记录保存在 Emby 的 DataPath 下 `lte-failures.json`，跨任务运行保留。
 
 | 失败次数 | 行为 |
 |---------|------|
@@ -102,6 +102,7 @@
 
 ```bash
 dotnet build src/LocalThemeExtractor.csproj -c Release
+dotnet test tests/LocalThemeExtractor.Tests.csproj -c Release
 ```
 
 输出：`src/bin/Release/netstandard2.0/LocalThemeExtractor.dll`
@@ -111,7 +112,8 @@ dotnet build src/LocalThemeExtractor.csproj -c Release
 ## 兼容性
 
 - Emby Server 4.7+（netstandard2.0）
-- Linux / Windows / macOS
+- Linux / Docker 当前为主要验证环境
+- Windows / macOS 当前未验证，SQLite 读取使用 Linux 原生库名，跨平台运行需要先适配对应的 SQLite 动态库
 - Docker 容器（linuxserver/emby 等）
 - 有无 GPU 均可（UseHwDecode 默认关闭）
 - 不依赖 SkiaSharp 或任何图像处理库

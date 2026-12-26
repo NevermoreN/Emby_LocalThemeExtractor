@@ -14,3 +14,4 @@ using System.Runtime.Versioning;
 [assembly: ComVisible(false)]
 [assembly: AssemblyFileVersion("1.5.0.0")]
 [assembly: AssemblyVersion("1.5.0.0")]
+[assembly: InternalsVisibleTo("LocalThemeExtractor.Tests")]

@@ -15,17 +15,17 @@ An Emby plugin that extracts theme songs from local media files using ffmpeg —
 ## Highlights
 
 - **Zero External Dependencies**: Uses only Emby's built-in ffmpeg — no network downloads, no SkiaSharp, no image libraries
-- **In-Memory Processing**: ffmpeg pipes output via `pipe:1` to memory — no temp files written to disk
-- **Bandwidth Optimized**: Uses `-map 0:a:0` to read only audio stream data, dramatically reducing I/O for cloud/FUSE mounted media
+- **Atomic File Output**: ffmpeg writes to a temporary file in the target directory, then atomically replaces `theme.mp3`
+- **Bandwidth Optimized**: Uses `-map 0:a:<decodable track>` to read the selected audio stream, reducing unrelated I/O on cloud/FUSE media
 - **3-Tier Detection**: silencedetect (~2MB) → blackdetect (~200MB) → fixed window (0 extra I/O)
 - **GPU Acceleration**: blackdetect supports nvdec / vaapi / videotoolbox / dxva2
 - **Read-Only FS Aware**: Automatically detects and skips read-only mount points, avoiding wasted detection bandwidth
-- **Persistent Failure Tracking**: Failure counts saved to `/config/data/lte-failures.json`, preserved across task runs
+- **Persistent Failure Tracking**: Failure counts are saved as `lte-failures.json` under Emby's configured DataPath and preserved across task runs
 - **STRM File Support**: Automatically resolves strm files to actual media paths
 - **Multi-Library Selection**: GenericEdit UI with multi-select library picker
 - **Post-Run Library Scan**: Automatically triggers a library scan when new theme.mp3 files were written, so Emby registers them immediately (no scan on empty runs)
-- **48 kHz Output**: MP3 keeps the native 48 kHz sample rate of film/TV audio instead of resampling to 44.1 kHz
-- **Undecodable-Track Avoidance**: Chinese 4K WEB-DLs often put an Audio Vivid (av3a) track first, which ffmpeg cannot decode; the plugin probes with ffprobe and automatically picks the first decodable track (DTS/EAC3/AAC/...) instead
+- **48 kHz Output**: MP3 is encoded at a consistent 48 kHz output rate instead of the previous 44.1 kHz output
+- **Undecodable-Track Avoidance**: Chinese 4K WEB-DLs often put an Audio Vivid (av3a) track first, which ffmpeg cannot decode; the plugin probes with ffprobe and automatically picks the first decodable track (DTS/EAC3/AAC/...), reusing the probe result within the current item
 
 ## Installation
 
@@ -87,7 +87,7 @@ Movies:
 
 ## Failure Retry Mechanism
 
-Failure records are persisted in `/config/data/lte-failures.json`.
+Failure records are persisted as `lte-failures.json` under Emby's configured DataPath.
 
 | Failure Count | Behavior |
 |--------------|----------|
@@ -102,6 +102,7 @@ Delete `lte-failures.json` to reset all failure records.
 
 ```bash
 dotnet build src/LocalThemeExtractor.csproj -c Release
+dotnet test tests/LocalThemeExtractor.Tests.csproj -c Release
 ```
 
 Output: `src/bin/Release/netstandard2.0/LocalThemeExtractor.dll`
@@ -111,7 +112,8 @@ Output: `src/bin/Release/netstandard2.0/LocalThemeExtractor.dll`
 ## Compatibility
 
 - Emby Server 4.7+ (netstandard2.0)
-- Linux / Windows / macOS
+- Linux / Docker are the primary validated environments
+- Windows / macOS are not currently validated. SQLite is loaded through the Linux native library name, so those platforms need a native-library adapter first
 - Docker containers (linuxserver/emby, etc.)
 - Works with or without GPU (UseHwDecode defaults to off)
 - No dependency on SkiaSharp or any image processing library

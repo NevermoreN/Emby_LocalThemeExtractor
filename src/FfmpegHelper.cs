@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Collections.Generic;
+using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -11,36 +13,92 @@ namespace LocalThemeExtractor
 {
     internal static class FfmpegHelper
     {
+        internal sealed class MediaProbeResult
+        {
+            public double? DurationSeconds { get; set; }
+            public int AudioIndex { get; set; }
+        }
+
         private static string _ffmpegPath;
+        private static string _ffprobePath;
 
         public static string FfmpegPath
         {
             get
             {
                 if (_ffmpegPath != null) return _ffmpegPath;
-                string[] candidates = {
+                _ffmpegPath = FindBinary("ffmpeg", new[]
+                {
                     "/app/emby/bin/ffmpeg",
                     "/usr/local/bin/ffmpeg",
                     "/usr/bin/ffmpeg",
                     "/app/ffmpeg",
-                    "/usr/lib/jellyfin-ffmpeg/ffmpeg",
-                };
-                foreach (var p in candidates)
-                    if (File.Exists(p)) { _ffmpegPath = p; return p; }
-                try
-                {
-                    var psi = new ProcessStartInfo("which", "ffmpeg")
-                    { UseShellExecute = false, RedirectStandardOutput = true, CreateNoWindow = true };
-                    using (var proc = Process.Start(psi))
-                    {
-                        string r = proc.StandardOutput.ReadToEnd().Trim();
-                        proc.WaitForExit();
-                        if (proc.ExitCode == 0 && File.Exists(r)) { _ffmpegPath = r; return r; }
-                    }
-                }
-                catch { }
-                return null;
+                    "/usr/lib/jellyfin-ffmpeg/ffmpeg"
+                });
+                return _ffmpegPath;
             }
+        }
+
+        private static string FfprobePath
+        {
+            get
+            {
+                if (_ffprobePath != null) return _ffprobePath;
+
+                string configured = Environment.GetEnvironmentVariable("FFPROBE_PATH");
+                if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+                {
+                    _ffprobePath = configured;
+                    return _ffprobePath;
+                }
+
+                _ffprobePath = FindSiblingBinary(FfmpegPath, "ffprobe");
+                return _ffprobePath;
+            }
+        }
+
+        private static string FindBinary(string name, IEnumerable<string> candidates)
+        {
+            string configured = Environment.GetEnvironmentVariable(
+                string.Equals(name, "ffmpeg", StringComparison.OrdinalIgnoreCase)
+                    ? "FFMPEG_PATH"
+                    : "FFPROBE_PATH");
+            if (!string.IsNullOrWhiteSpace(configured) && File.Exists(configured))
+                return configured;
+
+            foreach (string candidate in candidates)
+            {
+                if (File.Exists(candidate)) return candidate;
+            }
+
+            string path = Environment.GetEnvironmentVariable("PATH");
+            if (!string.IsNullOrWhiteSpace(path))
+            {
+                foreach (string directory in path.Split(Path.PathSeparator))
+                {
+                    if (string.IsNullOrWhiteSpace(directory)) continue;
+                    string candidate = Path.Combine(directory, name);
+                    if (File.Exists(candidate)) return candidate;
+                    candidate = Path.Combine(directory, name + ".exe");
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+
+            return null;
+        }
+
+        private static string FindSiblingBinary(string binary, string name)
+        {
+            if (string.IsNullOrEmpty(binary)) return null;
+            string directory = Path.GetDirectoryName(binary);
+            if (!string.IsNullOrEmpty(directory))
+            {
+                string candidate = Path.Combine(directory, name);
+                if (File.Exists(candidate)) return candidate;
+                candidate = Path.Combine(directory, name + ".exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+            return FindBinary(name, new string[0]);
         }
 
         // ── Pick a decodable audio stream ───────────────────────────────
@@ -55,33 +113,85 @@ namespace LocalThemeExtractor
         public static async Task<int> GetDecodableAudioIndexAsync(
             string sourceUrl, ILogger logger, CancellationToken ct)
         {
-            string probe = FfmpegPath?.Replace("ffmpeg", "ffprobe");
-            if (probe == null || !File.Exists(probe)) return 0;
+            MediaProbeResult result = await ProbeMediaAsync(sourceUrl, logger, ct);
+            return result?.AudioIndex ?? 0;
+        }
 
-            string args = string.Format(
-                "-v error -select_streams a -show_entries stream=index,codec_name -of csv=p=0 \"{0}\"",
-                sourceUrl);
-            string output = await RunProcessCaptureStdoutAsync(probe, args, logger, ct);
-            if (string.IsNullOrEmpty(output)) return 0;
-
-            // 每行一条音频轨（"文件流号,codec_name"），行序即音频相对序。
-            // 行首永远有流号，codec_name 缺失时为空 —— 以行计数保证索引对齐。
-            int rel = 0;
-            foreach (var rawLine in output.Split('\n'))
+        public static async Task<MediaProbeResult> ProbeMediaAsync(
+            string sourceUrl, ILogger logger, CancellationToken ct)
+        {
+            var result = new MediaProbeResult();
+            string probe = FfprobePath;
+            if (probe != null && File.Exists(probe))
             {
-                var line = rawLine.Trim();
-                if (line.Length == 0) continue;
-                int comma = line.IndexOf(',');
-                string codec = comma >= 0 ? line.Substring(comma + 1).Trim() : "";
+                string args = string.Format(
+                    "-v error -select_streams a -show_entries stream=index,codec_name:format=duration -of json {0}",
+                    QuoteArgument(sourceUrl));
+                string output = await RunProcessCaptureStdoutAsync(probe, args, logger, ct);
+                if (!string.IsNullOrEmpty(output))
+                {
+                    result = ParseProbeOutput(output);
+
+                    if (result.DurationSeconds != null)
+                        return result;
+                }
+            }
+
+            if (FfmpegPath == null) return result;
+            string stderr = await RunFfmpegCaptureStderrAsync(
+                string.Format("-nostdin -i {0} -t 0 -f null -", QuoteArgument(sourceUrl)), logger, ct, true);
+            if (stderr != null)
+            {
+                Match durationMatch = Regex.Match(stderr, @"Duration:\s*(\d+):(\d+):(\d+\.?\d*)");
+                if (durationMatch.Success)
+                {
+                    double hours = double.Parse(durationMatch.Groups[1].Value, CultureInfo.InvariantCulture);
+                    double minutes = double.Parse(durationMatch.Groups[2].Value, CultureInfo.InvariantCulture);
+                    double seconds = double.Parse(durationMatch.Groups[3].Value, CultureInfo.InvariantCulture);
+                    result.DurationSeconds = hours * 3600 + minutes * 60 + seconds;
+                }
+            }
+            return result;
+        }
+
+        internal static MediaProbeResult ParseProbeOutput(string output)
+        {
+            var result = new MediaProbeResult();
+            if (string.IsNullOrEmpty(output)) return result;
+
+            var durationMatch = Regex.Match(
+                output, "\\\"duration\\\"\\s*:\\s*\\\"?([0-9]+(?:\\.[0-9]+)?)\\\"?",
+                RegexOptions.IgnoreCase);
+            if (durationMatch.Success && double.TryParse(
+                durationMatch.Groups[1].Value, NumberStyles.Any,
+                CultureInfo.InvariantCulture, out double duration))
+            {
+                result.DurationSeconds = duration;
+            }
+
+            var streamMatches = Regex.Matches(output, "\\{[^{}]*\\}", RegexOptions.Singleline);
+            int relativeIndex = 0;
+            foreach (Match match in streamMatches)
+            {
+                if (!Regex.IsMatch(match.Value, "\\\"index\\\"\\s*:", RegexOptions.IgnoreCase))
+                    continue;
+
+                int currentIndex = relativeIndex++;
+                Match codecMatch = Regex.Match(
+                    match.Value, "\\\"codec_name\\\"\\s*:\\s*\\\"([^\\\"]*)\\\"",
+                    RegexOptions.IgnoreCase);
+                if (!codecMatch.Success) continue;
+
+                string codec = codecMatch.Groups[1].Value.Trim();
                 if (codec.Length > 0 &&
                     !codec.Equals("unknown", StringComparison.OrdinalIgnoreCase) &&
                     !codec.Equals("none", StringComparison.OrdinalIgnoreCase))
                 {
-                    return rel;
+                    result.AudioIndex = currentIndex;
+                    break;
                 }
-                rel++;
             }
-            return 0;
+            return result;
         }
 
         // ── Extract audio to memory (pipe:1) ────────────────────────────
@@ -98,7 +208,8 @@ namespace LocalThemeExtractor
             bool useHwDecode,
             string hwDecoderName,
             ILogger logger,
-            CancellationToken ct)
+            CancellationToken ct,
+            int? audioIndex = null)
         {
             if (string.IsNullOrEmpty(FfmpegPath))
             {
@@ -117,17 +228,103 @@ namespace LocalThemeExtractor
             // -map 0:a instead of -vn: tells demuxer to only read audio packets,
             // saving bandwidth on CloudDrive (avoids reading interleaved video data)
             // No -hwaccel needed: audio-only extraction has no video decode
-            // -ar 48000: 绝大多数影视音轨本身就是 48kHz，保持原采样率，避免多做一次
-            // 48k→44.1k 的有损重采样
-            int aIdx = await GetDecodableAudioIndexAsync(sourceUrl, logger, ct);
+            // -ar 48000: keep the plugin's documented fixed 48 kHz output format.
+            int aIdx = audioIndex ?? await GetDecodableAudioIndexAsync(sourceUrl, logger, ct);
             if (aIdx > 0)
                 logger.Info("[LTE] 首音轨不可解码（av3a 菁彩声等），改用音轨 {0}", aIdx);
             string args = string.Format(CultureInfo.InvariantCulture,
-                "-ss {0:F3} -i \"{1}\" -t {2:F3} -map 0:a:{4} -acodec libmp3lame -ab {3}k -ar 48000 -f mp3 -y pipe:1",
-                startSec, sourceUrl, duration, bitrateKbps, aIdx);
+                "-nostdin -ss {0:F3} -i {1} -t {2:F3} -map 0:a:{4} -acodec libmp3lame -ab {3}k -ar 48000 -f mp3 -y pipe:1",
+                startSec, QuoteArgument(sourceUrl), duration, bitrateKbps, aIdx);
 
             logger.Info("[LTE] ffmpeg pipe extract: {0}s-{1}s from {2}", startSec, endSec, sourceUrl);
             return await RunFfmpegPipeAsync(args, logger, ct);
+        }
+
+        /// <summary>
+        /// Extract directly to a temporary file. This avoids keeping the complete
+        /// MP3 in managed memory and lets the caller atomically publish the file.
+        /// </summary>
+        public static async Task<bool> ExtractAudioToFileAsync(
+            string sourceUrl,
+            double startSec,
+            double endSec,
+            int bitrateKbps,
+            bool useHwDecode,
+            string hwDecoderName,
+            string outputPath,
+            ILogger logger,
+            CancellationToken ct,
+            int? audioIndex = null)
+        {
+            if (string.IsNullOrEmpty(FfmpegPath))
+            {
+                logger.Warn("[LTE] ffmpeg not found");
+                return false;
+            }
+
+            double duration = endSec - startSec;
+            if (duration <= 0 || string.IsNullOrEmpty(outputPath))
+            {
+                logger.Warn("[LTE] Invalid file segment: start={0} end={1}", startSec, endSec);
+                return false;
+            }
+
+            if (File.Exists(outputPath))
+            {
+                logger.Warn("[LTE] Temporary output already exists, refusing to overwrite: {0}", outputPath);
+                return false;
+            }
+
+            string directory = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
+
+            int aIdx = audioIndex ?? await GetDecodableAudioIndexAsync(sourceUrl, logger, ct);
+            if (aIdx > 0)
+                logger.Info("[LTE] 首音轨不可解码（av3a 菁彩声等），改用音轨 {0}", aIdx);
+
+            string args = string.Format(CultureInfo.InvariantCulture,
+                "-nostdin -ss {0:F3} -i {1} -t {2:F3} -map 0:a:{4} -acodec libmp3lame -ab {3}k -ar 48000 -f mp3 -y {5}",
+                startSec, QuoteArgument(sourceUrl), duration, bitrateKbps, aIdx,
+                QuoteArgument(outputPath));
+
+            logger.Info("[LTE] ffmpeg file extract: {0}s-{1}s from {2}", startSec, endSec, sourceUrl);
+            string stderr;
+            try
+            {
+                stderr = await RunProcessCaptureStderrAsync(FfmpegPath, args, logger, ct);
+            }
+            catch (OperationCanceledException)
+            {
+                TryDeleteFile(outputPath);
+                throw;
+            }
+
+            if (stderr == null || !File.Exists(outputPath))
+            {
+                TryDeleteFile(outputPath);
+                return false;
+            }
+
+            try
+            {
+                if (new FileInfo(outputPath).Length >= 1000)
+                    return true;
+            }
+            catch
+            {
+            }
+
+            TryDeleteFile(outputPath);
+            return false;
+        }
+
+        private static void TryDeleteFile(string path)
+        {
+            try
+            {
+                if (File.Exists(path)) File.Delete(path);
+            }
+            catch { }
         }
 
         // ── Silence detection (audio only, very low bandwidth) ──────────
@@ -138,17 +335,18 @@ namespace LocalThemeExtractor
             int lookbackSec,
             double minMusicSeconds,
             ILogger logger,
-            CancellationToken ct)
+            CancellationToken ct,
+            int? audioIndex = null)
         {
             if (string.IsNullOrEmpty(FfmpegPath)) return null;
 
             double scanStart = Math.Max(0, totalDurationSec - lookbackSec);
 
             // silencedetect 需要真解码，同样必须避开 av3a 等不可解码的首音轨
-            int aIdx = await GetDecodableAudioIndexAsync(sourceUrl, logger, ct);
+            int aIdx = audioIndex ?? await GetDecodableAudioIndexAsync(sourceUrl, logger, ct);
             string args = string.Format(CultureInfo.InvariantCulture,
-                "-ss {0:F0} -i \"{1}\" -map 0:a:{2} -af \"silencedetect=noise=-35dB:d=1.5\" -f null -",
-                scanStart, sourceUrl, aIdx);
+                "-nostdin -ss {0:F0} -i {1} -map 0:a:{2} -af \"silencedetect=noise=-35dB:d=1.5\" -f null -",
+                scanStart, QuoteArgument(sourceUrl), aIdx);
 
             logger.Info("[LTE] silencedetect (audio only, last {0}s): {1}", lookbackSec, sourceUrl);
 
@@ -188,19 +386,21 @@ namespace LocalThemeExtractor
             bool useHwDecode,
             string hwDecoderName,
             ILogger logger,
-            CancellationToken ct)
+            CancellationToken ct,
+            double minRemainingSeconds = 0)
         {
             if (string.IsNullOrEmpty(FfmpegPath)) return null;
 
             double scanStart = Math.Max(0, totalDurationSec - lookbackSec);
 
-            string hwArg = useHwDecode && !string.IsNullOrEmpty(hwDecoderName)
-                ? string.Format("-hwaccel {0} ", hwDecoderName)
+            string validatedHwDecoder = ValidateHwDecoderName(hwDecoderName);
+            string hwArg = useHwDecode && !string.IsNullOrEmpty(validatedHwDecoder)
+                ? string.Format("-hwaccel {0} ", validatedHwDecoder)
                 : "";
 
             string args = string.Format(CultureInfo.InvariantCulture,
-                "{0}-ss {1:F0} -i \"{2}\" -vf \"blackdetect=d=0.5:pix_th=0.10\" -an -f null -",
-                hwArg, scanStart, sourceUrl);
+                "-nostdin {0}-ss {1:F0} -i {2} -vf \"blackdetect=d=0.5:pix_th=0.10\" -an -f null -",
+                hwArg, scanStart, QuoteArgument(sourceUrl));
 
             logger.Info("[LTE] blackdetect (video, last {0}s): {1}", lookbackSec, sourceUrl);
 
@@ -208,23 +408,26 @@ namespace LocalThemeExtractor
             if (stderr == null) return null;
 
             var regex = new Regex(@"black_start:(\d+\.?\d*)", RegexOptions.IgnoreCase);
-            double? firstBlackAbsolute = null;
+            double? lastBlackAbsolute = null;
 
             foreach (Match m in regex.Matches(stderr))
             {
                 double relSec = double.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
                 double absSec = scanStart + relSec;
 
-                if (firstBlackAbsolute == null || absSec < firstBlackAbsolute)
-                    firstBlackAbsolute = absSec;
+                if (totalDurationSec - 5 - absSec < minRemainingSeconds)
+                    continue;
+
+                if (lastBlackAbsolute == null || absSec > lastBlackAbsolute)
+                    lastBlackAbsolute = absSec;
             }
 
-            if (firstBlackAbsolute != null)
-                logger.Info("[LTE] black frame at {0:F1}s", firstBlackAbsolute);
+            if (lastBlackAbsolute != null)
+                logger.Info("[LTE] black frame at {0:F1}s", lastBlackAbsolute);
             else
                 logger.Info("[LTE] no black frame (last {0}s)", lookbackSec);
 
-            return firstBlackAbsolute;
+            return lastBlackAbsolute;
         }
 
         // ── Probe duration ───────────────────────────────────────────────
@@ -232,35 +435,8 @@ namespace LocalThemeExtractor
         public static async Task<double?> ProbeDurationAsync(
             string sourceUrl, ILogger logger, CancellationToken ct)
         {
-            string probe = FfmpegPath?.Replace("ffmpeg", "ffprobe");
-            if (probe != null && File.Exists(probe))
-            {
-                string args = string.Format(
-                    "-v error -show_entries format=duration -of default=noprint_wrappers=1:nokey=1 \"{0}\"",
-                    sourceUrl);
-                string output = await RunProcessCaptureStdoutAsync(probe, args, logger, ct);
-                if (output != null && double.TryParse(output.Trim(),
-                    NumberStyles.Any, CultureInfo.InvariantCulture, out double d))
-                {
-                    return d;
-                }
-            }
-
-            if (FfmpegPath == null) return null;
-            // Only read container headers (no decoding), exit immediately after parsing metadata
-            string stderr = await RunFfmpegCaptureStderrAsync(
-                string.Format("-i \"{0}\" -map 0:a -t 0 -f null -", sourceUrl), logger, ct);
-            if (stderr == null) return null;
-
-            var m = Regex.Match(stderr, @"Duration:\s*(\d+):(\d+):(\d+\.?\d*)");
-            if (m.Success)
-            {
-                double h   = double.Parse(m.Groups[1].Value);
-                double min = double.Parse(m.Groups[2].Value);
-                double sec = double.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
-                return h * 3600 + min * 60 + sec;
-            }
-            return null;
+            MediaProbeResult result = await ProbeMediaAsync(sourceUrl, logger, ct);
+            return result?.DurationSeconds;
         }
 
         // ── Private: pipe stdout as binary ───────────────────────────────
@@ -270,15 +446,7 @@ namespace LocalThemeExtractor
         {
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = FfmpegPath,
-                    Arguments = args,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
+                ProcessStartInfo psi = CreateProcessStartInfo(FfmpegPath, args);
 
                 using (var proc = Process.Start(psi))
                 using (var ms = new MemoryStream())
@@ -287,24 +455,32 @@ namespace LocalThemeExtractor
                     var copyTask = proc.StandardOutput.BaseStream.CopyToAsync(ms, 81920, ct);
                     var stderrTask = proc.StandardError.ReadToEndAsync();
 
-                    // Wait for process exit FIRST (has timeout).
-                    // When process exits, stdout closes → copyTask completes.
-                    // If process hangs, timeout fires → we kill it → stdout closes.
-                    bool exited = await WaitForExitAsync(proc, 300000, ct);
+                    bool exited;
+                    try
+                    {
+                        exited = await WaitForExitAsync(proc, 300000, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        KillAndWait(proc);
+                        await DrainAsync(copyTask);
+                        await DrainAsync(stderrTask);
+                        throw;
+                    }
                     if (!exited)
                     {
-                        try { proc.Kill(); } catch { }
+                        KillAndWait(proc);
+                        await DrainAsync(copyTask);
+                        await DrainAsync(stderrTask);
                         logger.Warn("[LTE] ffmpeg pipe timed out");
                         return null;
                     }
 
-                    // Process exited, stdout is closed, copyTask should finish immediately
-                    try { await copyTask; } catch { }
+                    await copyTask;
+                    string err = await stderrTask;
 
                     if (proc.ExitCode != 0)
                     {
-                        string err = await stderrTask;
-                        try { File.WriteAllText("/config/data/lte-ffmpeg-last-error.txt", err); } catch { }
                         string errTail = err.Length > 500 ? err.Substring(err.Length - 500) : err;
                         logger.Warn("[LTE] ffmpeg pipe exit {0}: {1}", proc.ExitCode, errTail);
                         return null;
@@ -320,6 +496,10 @@ namespace LocalThemeExtractor
                     return data;
                 }
             }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
             catch (Exception ex)
             {
                 logger.ErrorException("[LTE] ffmpeg pipe error", ex, Array.Empty<object>());
@@ -327,42 +507,110 @@ namespace LocalThemeExtractor
             }
         }
 
+        private static string ValidateHwDecoderName(string name)
+        {
+            if (string.IsNullOrWhiteSpace(name)) return null;
+            switch (name.Trim().ToLowerInvariant())
+            {
+                case "nvdec":
+                case "vaapi":
+                case "videotoolbox":
+                case "dxva2":
+                    return name.Trim().ToLowerInvariant();
+                default:
+                    return null;
+            }
+        }
+
+        private static string QuoteArgument(string value)
+        {
+            if (value == null) return "\"\"";
+            if (value.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
+                throw new ArgumentException("命令参数包含非法换行或空字符");
+
+            // ProcessStartInfo.Arguments is parsed by the runtime rather than a
+            // shell. Unix keeps backslashes in ordinary paths literal, while the
+            // Windows command-line parser requires the standard backslash rules
+            // around quotes.
+            if (Environment.OSVersion.Platform == PlatformID.Win32NT)
+            {
+                var builder = new StringBuilder("\"");
+                int slashCount = 0;
+                foreach (char ch in value)
+                {
+                    if (ch == '\\')
+                    {
+                        slashCount++;
+                        continue;
+                    }
+                    if (ch == '\"')
+                    {
+                        builder.Append('\\', slashCount * 2 + 1);
+                        builder.Append('\"');
+                        slashCount = 0;
+                        continue;
+                    }
+                    builder.Append('\\', slashCount);
+                    builder.Append(ch);
+                    slashCount = 0;
+                }
+                builder.Append('\\', slashCount * 2);
+                builder.Append('\"');
+                return builder.ToString();
+            }
+
+            return "\"" + value.Replace("\"", "\\\"") + "\"";
+        }
+
         // ── Private: capture stderr ──────────────────────────────────────
 
         private static async Task<string> RunFfmpegCaptureStderrAsync(
-            string args, ILogger logger, CancellationToken ct)
+            string args, ILogger logger, CancellationToken ct, bool acceptNonZeroExit = false)
         {
-            return await RunProcessCaptureStderrAsync(FfmpegPath, args, logger, ct);
+            return await RunProcessCaptureStderrAsync(FfmpegPath, args, logger, ct, acceptNonZeroExit);
         }
 
         private static async Task<string> RunProcessCaptureStderrAsync(
-            string binary, string args, ILogger logger, CancellationToken ct)
+            string binary, string args, ILogger logger, CancellationToken ct,
+            bool acceptNonZeroExit = false)
         {
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = binary,
-                    Arguments = args,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
+                ProcessStartInfo psi = CreateProcessStartInfo(binary, args);
 
                 using (var proc = Process.Start(psi))
                 {
-                    proc.StandardOutput.ReadToEndAsync();
+                    var stdoutTask = proc.StandardOutput.ReadToEndAsync();
                     var stderrTask = proc.StandardError.ReadToEndAsync();
 
-                    bool exited = await WaitForExitAsync(proc, 600000, ct);
+                    bool exited;
+                    try
+                    {
+                        exited = await WaitForExitAsync(proc, 600000, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        KillAndWait(proc);
+                        await DrainAsync(stdoutTask);
+                        await DrainAsync(stderrTask);
+                        throw;
+                    }
                     if (!exited)
                     {
-                        try { proc.Kill(); } catch { }
+                        KillAndWait(proc);
+                        await DrainAsync(stdoutTask);
+                        await DrainAsync(stderrTask);
                         return null;
                     }
-                    return await stderrTask;
+
+                    await stdoutTask;
+                    string stderr = await stderrTask;
+                    return proc.ExitCode == 0 || acceptNonZeroExit ? stderr : null;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -376,29 +624,41 @@ namespace LocalThemeExtractor
         {
             try
             {
-                var psi = new ProcessStartInfo
-                {
-                    FileName = binary,
-                    Arguments = args,
-                    UseShellExecute = false,
-                    RedirectStandardOutput = true,
-                    RedirectStandardError = true,
-                    CreateNoWindow = true
-                };
+                ProcessStartInfo psi = CreateProcessStartInfo(binary, args);
 
                 using (var proc = Process.Start(psi))
                 {
                     var stdoutTask = proc.StandardOutput.ReadToEndAsync();
-                    proc.StandardError.ReadToEndAsync();
+                    var stderrTask = proc.StandardError.ReadToEndAsync();
 
-                    bool exited = await WaitForExitAsync(proc, 120000, ct);
+                    bool exited;
+                    try
+                    {
+                        exited = await WaitForExitAsync(proc, 120000, ct);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        KillAndWait(proc);
+                        await DrainAsync(stdoutTask);
+                        await DrainAsync(stderrTask);
+                        throw;
+                    }
                     if (!exited)
                     {
-                        try { proc.Kill(); } catch { }
+                        KillAndWait(proc);
+                        await DrainAsync(stdoutTask);
+                        await DrainAsync(stderrTask);
                         return null;
                     }
-                    return await stdoutTask;
+
+                    string stdout = await stdoutTask;
+                    await stderrTask;
+                    return proc.ExitCode == 0 ? stdout : null;
                 }
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
             }
             catch (Exception ex)
             {
@@ -407,22 +667,79 @@ namespace LocalThemeExtractor
             }
         }
 
-        private static Task<bool> WaitForExitAsync(Process proc, int timeoutMs, CancellationToken ct)
+        private static ProcessStartInfo CreateProcessStartInfo(string binary, string args)
+        {
+            var psi = new ProcessStartInfo
+            {
+                FileName = binary,
+                Arguments = args,
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                CreateNoWindow = true
+            };
+
+            // Emby's Linux container binaries use a relative ELF interpreter
+            // (lib/ld-linux-x86-64.so.2). Launching them from / reports ENOENT
+            // even though the executable exists. Use the install root as cwd when
+            // the matching loader is present, rather than relying on the server's cwd.
+            string binaryDirectory = Path.GetDirectoryName(binary);
+            string installRoot = !string.IsNullOrEmpty(binaryDirectory)
+                ? Directory.GetParent(binaryDirectory)?.FullName
+                : null;
+            if (!string.IsNullOrEmpty(installRoot) &&
+                File.Exists(Path.Combine(installRoot, "lib", "ld-linux-x86-64.so.2")))
+            {
+                psi.WorkingDirectory = installRoot;
+            }
+
+            return psi;
+        }
+
+        private static async Task<bool> WaitForExitAsync(Process proc, int timeoutMs, CancellationToken ct)
         {
             var tcs = new TaskCompletionSource<bool>();
+            EventHandler exited = (s, e) => tcs.TrySetResult(true);
             proc.EnableRaisingEvents = true;
-            proc.Exited += (s, e) => tcs.TrySetResult(true);
-            if (proc.HasExited) tcs.TrySetResult(true);
-
-            var reg = ct.Register(() =>
+            proc.Exited += exited;
+            using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(ct))
             {
-                try { proc.Kill(); } catch { }
-                tcs.TrySetResult(false);
-            });
+                timeoutCts.CancelAfter(timeoutMs);
+                using (timeoutCts.Token.Register(() => tcs.TrySetCanceled()))
+                {
+                    try
+                    {
+                        if (proc.HasExited) return true;
+                        await tcs.Task;
+                        return true;
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        if (ct.IsCancellationRequested) throw;
+                        return false;
+                    }
+                    finally
+                    {
+                        proc.Exited -= exited;
+                    }
+                }
+            }
+        }
 
-            Task.Delay(timeoutMs).ContinueWith(_ => tcs.TrySetResult(false));
+        private static void KillAndWait(Process proc)
+        {
+            try
+            {
+                if (!proc.HasExited) proc.Kill();
+            }
+            catch { }
 
-            return tcs.Task.ContinueWith(t => { reg.Dispose(); return t.Result; });
+            try { proc.WaitForExit(5000); } catch { }
+        }
+
+        private static async Task DrainAsync(Task task)
+        {
+            try { await task; } catch { }
         }
     }
 }

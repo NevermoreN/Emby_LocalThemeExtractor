@@ -4,23 +4,11 @@
     <GenerateAssemblyInfo>False</GenerateAssemblyInfo>
     <TargetFramework>netstandard2.0</TargetFramework>
     <LangVersion>10.0</LangVersion>
-    <AllowUnsafeBlocks>True</AllowUnsafeBlocks>
+    <EmbySdkVersion>4.8.0.24-beta</EmbySdkVersion>
   </PropertyGroup>
   <ItemGroup>
     <PackageReference Include="System.Memory" Version="4.5.5" />
-  </ItemGroup>
-  <ItemGroup>
-    <Reference Include="MediaBrowser.Model">
-      <HintPath>/docker/code-server/config/.nuget/packages/mediabrowser.common/4.8.0.24-beta/lib/netstandard2.0/MediaBrowser.Model.dll</HintPath>
-    </Reference>
-    <Reference Include="Emby.Web.GenericEdit">
-      <HintPath>/docker/code-server/config/.nuget/packages/mediabrowser.common/4.8.0.24-beta/lib/netstandard2.0/Emby.Web.GenericEdit.dll</HintPath>
-    </Reference>
-    <Reference Include="MediaBrowser.Controller">
-      <HintPath>/docker/code-server/config/.nuget/packages/mediabrowser.server.core/4.8.0.24-beta/lib/netstandard2.0/MediaBrowser.Controller.dll</HintPath>
-    </Reference>
-    <Reference Include="MediaBrowser.Common">
-      <HintPath>/docker/code-server/config/.nuget/packages/mediabrowser.common/4.8.0.24-beta/lib/netstandard2.0/MediaBrowser.Common.dll</HintPath>
-    </Reference>
+    <PackageReference Include="MediaBrowser.Common" Version="$(EmbySdkVersion)" />
+    <PackageReference Include="MediaBrowser.Server.Core" Version="$(EmbySdkVersion)" />
   </ItemGroup>
 </Project>

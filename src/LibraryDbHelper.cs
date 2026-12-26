@@ -62,22 +62,26 @@ internal static class LibraryDbHelper
 
 	private const int TypeEpisode = 8;
 
+	// ItemExtradataTypes identifies type 2 as LibraryOptions in current Emby
+	// databases. Type 3 is retained as a compatibility fallback for variants
+	// that stored the same payload under the newer id.
 	private const int ExtradataLibraryOptions = 2;
+
+	private const int LegacyExtradataLibraryOptions = 3;
 
 	private const int MarkerIntroStart = 1;
 
 	private const int MarkerIntroEnd = 2;
 
-	private static string DbPath => "/config/data/library.db";
-
-	public static List<LibraryInfo> GetLibraries()
+	public static List<LibraryInfo> GetLibraries(string dbPath)
 	{
 		List<LibraryInfo> result = new List<LibraryInfo>();
-		if (!File.Exists(DbPath))
+		if (!File.Exists(dbPath))
 		{
 			return result;
 		}
-		SqliteReader.Query(DbPath, "SELECT cf.Id, cf.Name, ie.Value FROM MediaItems cf LEFT JOIN ItemExtradata ie        ON cf.Id = ie.ItemId AND ie.ExtradataTypeId = " + 2 + " WHERE cf.type = " + 4 + " ORDER BY cf.Name", delegate(Func<int, object> read)
+		string sql = "SELECT cf.Id, cf.Name, COALESCE((SELECT Value FROM ItemExtradata ie3 WHERE ie3.ItemId = cf.Id AND ie3.ExtradataTypeId = " + ExtradataLibraryOptions + " LIMIT 1), (SELECT Value FROM ItemExtradata ie2 WHERE ie2.ItemId = cf.Id AND ie2.ExtradataTypeId = " + LegacyExtradataLibraryOptions + " LIMIT 1)) FROM MediaItems cf WHERE cf.type = " + 4 + " ORDER BY cf.Name";
+		SqliteReader.Query(dbPath, sql, delegate(Func<int, object> read)
 		{
 			string id = SqliteReader.GetLong(read, 0, 0L).ToString();
 			string name = SqliteReader.GetString(read, 1) ?? "";
@@ -104,17 +108,17 @@ internal static class LibraryDbHelper
 	/// 片头标记的系列 Id（含被跳过的）——调用方必须用它做片尾回退的排除表，否则被
 	/// 跳过的剧会漏进片尾回退线被改做片尾提取。
 	/// </summary>
-	public static List<(EpisodeInfo ep, IntroMarker intro)> GetIntroEpisodesPerSeries(int preferSeason, int preferEpisode, int minIntroSeconds, ICollection<string> libraryIds, out int skippedNoTargetEpisode, out HashSet<long> allMarkedSeriesIds)
+	public static List<(EpisodeInfo ep, IntroMarker intro)> GetIntroEpisodesPerSeries(int preferSeason, int preferEpisode, int minIntroSeconds, ICollection<string> libraryIds, string dbPath, out int skippedNoTargetEpisode, out HashSet<long> allMarkedSeriesIds)
 	{
 		skippedNoTargetEpisode = 0;
 		allMarkedSeriesIds = new HashSet<long>();
 		List<(EpisodeInfo, IntroMarker)> list = new List<(EpisodeInfo, IntroMarker)>();
-		if (!File.Exists(DbPath))
+		if (!File.Exists(dbPath))
 		{
 			return list;
 		}
 		Dictionary<long, IntroMarker> episodeMarkers = new Dictionary<long, IntroMarker>();
-		SqliteReader.Query(DbPath, "SELECT ItemId, StartPositionTicks, MarkerType FROM Chapters3 WHERE MarkerType IN (" + 1 + "," + 2 + ") ORDER BY ItemId, StartPositionTicks", delegate(Func<int, object> read)
+		SqliteReader.Query(dbPath, "SELECT ItemId, StartPositionTicks, MarkerType FROM Chapters3 WHERE MarkerType IN (" + 1 + "," + 2 + ") ORDER BY ItemId, StartPositionTicks", delegate(Func<int, object> read)
 		{
 			long long4 = SqliteReader.GetLong(read, 0, 0L);
 			long long5 = SqliteReader.GetLong(read, 1, 0L);
@@ -162,11 +166,11 @@ internal static class LibraryDbHelper
 		{
 			return list;
 		}
-		HashSet<long> physicalFolderIds = GetPhysicalFolderIds(ParseCfIds(libraryIds));
+		HashSet<long> physicalFolderIds = GetPhysicalFolderIds(dbPath, ParseCfIds(libraryIds));
 		string text = string.Join(",", episodeMarkers.Keys);
 		string text2 = BuildSeriesPfFilter(physicalFolderIds);
 		Dictionary<long, List<(EpisodeInfo, IntroMarker)>> seriesMap = new Dictionary<long, List<(EpisodeInfo, IntroMarker)>>();
-		SqliteReader.Query(DbPath, "SELECT ep.Id, ep.Path, ep.IndexNumber, ep.ParentIndexNumber,       ep.SeriesId, ep.SeriesName FROM MediaItems ep WHERE ep.type = " + 8 + "   AND ep.Id IN (" + text + ")   " + text2, delegate(Func<int, object> read)
+		SqliteReader.Query(dbPath, "SELECT ep.Id, ep.Path, ep.IndexNumber, ep.ParentIndexNumber,       ep.SeriesId, ep.SeriesName FROM MediaItems ep WHERE ep.type = " + 8 + "   AND ep.Id IN (" + text + ")   " + text2, delegate(Func<int, object> read)
 		{
 			long long2 = SqliteReader.GetLong(read, 0, 0L);
 			string path = SqliteReader.GetString(read, 1) ?? "";
@@ -200,7 +204,7 @@ internal static class LibraryDbHelper
 		allMarkedSeriesIds.UnionWith(seriesMap.Keys);
 		string text3 = string.Join(",", seriesMap.Keys);
 		Dictionary<long, string> seriesPaths = new Dictionary<long, string>();
-		SqliteReader.Query(DbPath, "SELECT Id, Path FROM MediaItems WHERE type = " + 6 + "   AND Id IN (" + text3 + ")", delegate(Func<int, object> read)
+		SqliteReader.Query(dbPath, "SELECT Id, Path FROM MediaItems WHERE type = " + 6 + "   AND Id IN (" + text3 + ")", delegate(Func<int, object> read)
 		{
 			long @long = SqliteReader.GetLong(read, 0, 0L);
 			string value2 = SqliteReader.GetString(read, 1) ?? "";
@@ -253,17 +257,17 @@ internal static class LibraryDbHelper
 		return list;
 	}
 
-	public static List<EpisodeInfo> GetTvSeriesForFallback(HashSet<long> excludeSeriesIds, ICollection<string> libraryIds = null)
+	public static List<EpisodeInfo> GetTvSeriesForFallback(HashSet<long> excludeSeriesIds, ICollection<string> libraryIds, string dbPath)
 	{
 		List<EpisodeInfo> list = new List<EpisodeInfo>();
-		if (!File.Exists(DbPath))
+		if (!File.Exists(dbPath))
 		{
 			return list;
 		}
-		string text = BuildSeriesPfFilter(GetPhysicalFolderIds(ParseCfIds(libraryIds)));
+		string text = BuildSeriesPfFilter(GetPhysicalFolderIds(dbPath, ParseCfIds(libraryIds)));
 		string sql = "SELECT ep.Id, ep.Path, ep.IndexNumber, ep.ParentIndexNumber,       ep.SeriesId, ep.SeriesName FROM MediaItems ep INNER JOIN (   SELECT SeriesId,          MAX(ParentIndexNumber * 10000 + IndexNumber) as maxKey   FROM MediaItems   WHERE type = " + 8 + "     AND Path IS NOT NULL   GROUP BY SeriesId ) best ON ep.SeriesId = best.SeriesId       AND (ep.ParentIndexNumber * 10000 + ep.IndexNumber) = best.maxKey WHERE ep.type = " + 8 + "   AND ep.Path IS NOT NULL   " + text;
 		Dictionary<long, EpisodeInfo> seriesMap = new Dictionary<long, EpisodeInfo>();
-		SqliteReader.Query(DbPath, sql, delegate(Func<int, object> read)
+		SqliteReader.Query(dbPath, sql, delegate(Func<int, object> read)
 		{
 			long long2 = SqliteReader.GetLong(read, 0, 0L);
 			string path = SqliteReader.GetString(read, 1) ?? "";
@@ -290,7 +294,7 @@ internal static class LibraryDbHelper
 		}
 		string text2 = string.Join(",", seriesMap.Keys);
 		Dictionary<long, string> seriesPaths = new Dictionary<long, string>();
-		SqliteReader.Query(DbPath, "SELECT Id, Path FROM MediaItems WHERE type = " + 6 + "   AND Id IN (" + text2 + ")", delegate(Func<int, object> read)
+		SqliteReader.Query(dbPath, "SELECT Id, Path FROM MediaItems WHERE type = " + 6 + "   AND Id IN (" + text2 + ")", delegate(Func<int, object> read)
 		{
 			long @long = SqliteReader.GetLong(read, 0, 0L);
 			string value2 = SqliteReader.GetString(read, 1) ?? "";
@@ -305,15 +309,15 @@ internal static class LibraryDbHelper
 		return list;
 	}
 
-	public static List<MovieInfo> GetAllMovies(ICollection<string> libraryIds = null)
+	public static List<MovieInfo> GetAllMovies(ICollection<string> libraryIds, string dbPath)
 	{
 		List<MovieInfo> result = new List<MovieInfo>();
-		if (!File.Exists(DbPath))
+		if (!File.Exists(dbPath))
 		{
 			return result;
 		}
-		string text = BuildMoviePfFilter(GetPhysicalFolderIds(ParseCfIds(libraryIds)));
-		SqliteReader.Query(DbPath, "SELECT Id, Name, Path FROM MediaItems WHERE type = " + 5 + "   AND Path IS NOT NULL   " + text, delegate(Func<int, object> read)
+		string text = BuildMoviePfFilter(GetPhysicalFolderIds(dbPath, ParseCfIds(libraryIds)));
+		SqliteReader.Query(dbPath, "SELECT Id, Name, Path FROM MediaItems WHERE type = " + 5 + "   AND Path IS NOT NULL   " + text, delegate(Func<int, object> read)
 		{
 			long @long = SqliteReader.GetLong(read, 0, 0L);
 			string name = SqliteReader.GetString(read, 1) ?? "";
@@ -330,7 +334,11 @@ internal static class LibraryDbHelper
 
 	private static HashSet<long> ParseCfIds(ICollection<string> cfIds)
 	{
-		if (cfIds == null || cfIds.Count == 0)
+		// null means that the user left the scope empty and explicitly requested all
+		// libraries. An empty set means that a non-empty scope was supplied but no
+		// valid numeric library id could be parsed. Keep those cases distinct so a
+		// malformed selection cannot silently widen the scan to every library.
+		if (cfIds == null)
 		{
 			return null;
 		}
@@ -342,23 +350,27 @@ internal static class LibraryDbHelper
 				hashSet.Add(result);
 			}
 		}
-		if (hashSet.Count <= 0)
-		{
-			return null;
-		}
 		return hashSet;
 	}
 
-	private static HashSet<long> GetPhysicalFolderIds(HashSet<long> cfIds)
+	private static HashSet<long> GetPhysicalFolderIds(string dbPath, HashSet<long> cfIds)
 	{
+		if (cfIds == null)
+		{
+			// A null scope means that the user selected all libraries. Preserve the
+			// null marker so the caller can omit the physical-folder filter.
+			return null;
+		}
+
 		HashSet<long> pfIds = new HashSet<long>();
-		if (cfIds == null || cfIds.Count == 0)
+		if (cfIds.Count == 0)
 		{
 			return pfIds;
 		}
 		string text = string.Join(",", cfIds);
 		HashSet<string> physicalPaths = new HashSet<string>(StringComparer.Ordinal);
-		SqliteReader.Query(DbPath, "SELECT Value FROM ItemExtradata WHERE ExtradataTypeId = " + 2 + "   AND ItemId IN (" + text + ")", delegate(Func<int, object> read)
+		string optionsSql = "SELECT Value FROM ItemExtradata WHERE ExtradataTypeId = " + ExtradataLibraryOptions + "   AND ItemId IN (" + text + ") UNION ALL SELECT Value FROM ItemExtradata legacy WHERE legacy.ExtradataTypeId = " + LegacyExtradataLibraryOptions + "   AND legacy.ItemId IN (" + text + ")   AND NOT EXISTS (SELECT 1 FROM ItemExtradata current WHERE current.ItemId = legacy.ItemId AND current.ExtradataTypeId = " + ExtradataLibraryOptions + ")";
+		SqliteReader.Query(dbPath, optionsSql, delegate(Func<int, object> read)
 		{
 			foreach (string item in ParsePathInfos(SqliteReader.GetString(read, 0) ?? ""))
 			{
@@ -377,7 +389,7 @@ internal static class LibraryDbHelper
 		{
 			list.Add("'" + item2.Replace("'", "''") + "'");
 		}
-		SqliteReader.Query(DbPath, "SELECT Id FROM MediaItems WHERE type = " + 3 + "   AND Path IN (" + string.Join(",", list) + ")", delegate(Func<int, object> read)
+		SqliteReader.Query(dbPath, "SELECT Id FROM MediaItems WHERE type = " + 3 + "   AND Path IN (" + string.Join(",", list) + ")", delegate(Func<int, object> read)
 		{
 			pfIds.Add(SqliteReader.GetLong(read, 0, 0L));
 		});
@@ -386,19 +398,27 @@ internal static class LibraryDbHelper
 
 	private static string BuildSeriesPfFilter(HashSet<long> allowedPfIds)
 	{
-		if (allowedPfIds == null || allowedPfIds.Count == 0)
+		if (allowedPfIds == null)
 		{
 			return "";
 		}
+		if (allowedPfIds.Count == 0)
+		{
+			return "AND 1 = 0";
+		}
 		string text = string.Join(",", allowedPfIds);
-		return "AND ep.SeriesId IN (SELECT Id FROM MediaItems WHERE type = " + 6 + "   AND ParentId IN (" + text + "))";
+		return "AND ep.SeriesId IN (SELECT ItemId FROM AncestorIds2 WHERE AncestorId IN (" + text + ")   AND ItemId IN (SELECT Id FROM MediaItems WHERE type = " + 6 + "))";
 	}
 
 	private static string BuildMoviePfFilter(HashSet<long> allowedPfIds)
 	{
-		if (allowedPfIds == null || allowedPfIds.Count == 0)
+		if (allowedPfIds == null)
 		{
 			return "";
+		}
+		if (allowedPfIds.Count == 0)
+		{
+			return "AND 1 = 0";
 		}
 		string text = string.Join(",", allowedPfIds);
 		return "AND Id IN (SELECT ItemId FROM AncestorIds2 WHERE AncestorId IN (" + text + "))";
@@ -420,7 +440,11 @@ internal static class LibraryDbHelper
 		{
 			if (item.Success)
 			{
-				list.Add(item.Groups[1].Value);
+				string path = item.Groups[1].Value
+					.Replace("\\\\", "\\")
+					.Replace("\\\"", "\"")
+					.Replace("\\/", "/");
+				list.Add(path);
 			}
 		}
 		return list;
