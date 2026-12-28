@@ -573,7 +573,10 @@ INSERT INTO Chapters3 (ItemId, StartPositionTicks, MarkerType) VALUES
             File.WriteAllText(filePath, "{\"key\":\"movie:legacy\",\"count\":6}\n");
             var tracker = new FailureTracker(3, dataPath);
 
-            Assert.True(tracker.IsBlacklisted("movie:legacy"));
+            // Legacy records have no timestamp, so the first post-upgrade run
+            // treats them as expired instead of extending the cooldown forever.
+            Assert.False(tracker.IsBlacklisted("movie:legacy"));
+            Assert.Equal(7, tracker.RecordFailure("movie:legacy"));
             Assert.Equal(1, tracker.ResetAll());
             Assert.False(tracker.IsBlacklisted("movie:legacy"));
         }

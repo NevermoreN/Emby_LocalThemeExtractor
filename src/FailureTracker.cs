@@ -114,6 +114,7 @@ namespace LocalThemeExtractor
         {
             lock (_saveLock)
             {
+                if (!_failures.ContainsKey(key)) return;
                 WithPersistenceLock(() => _failures.TryRemove(key, out _));
             }
         }
@@ -124,6 +125,7 @@ namespace LocalThemeExtractor
             bool removed = false;
             lock (_saveLock)
             {
+                if (!_failures.ContainsKey(key)) return false;
                 WithPersistenceLock(() => removed = _failures.TryRemove(key, out _));
             }
             return removed;
@@ -186,6 +188,7 @@ namespace LocalThemeExtractor
                     if (string.IsNullOrEmpty(key) || !countMatch.Success) continue;
 
                     DateTime lastFailure = _utcNow();
+                    bool hasValidTimestamp = false;
                     string timestamp = ReadJsonString(entry, "lastFailureUtc");
                     if (!string.IsNullOrEmpty(timestamp))
                     {
@@ -197,8 +200,11 @@ namespace LocalThemeExtractor
                             out parsed))
                         {
                             lastFailure = parsed.ToUniversalTime();
+                            hasValidTimestamp = true;
                         }
                     }
+                    if (!hasValidTimestamp)
+                        lastFailure = _utcNow().Subtract(_blacklistCooldown);
 
                     result[key] = new FailureEntry
                     {
@@ -254,7 +260,7 @@ namespace LocalThemeExtractor
             if (!string.IsNullOrEmpty(directory)) Directory.CreateDirectory(directory);
 
             IOException lastError = null;
-            for (int attempt = 0; attempt < 100; attempt++)
+            for (int attempt = 0; attempt < 20; attempt++)
             {
                 FileStream stream = null;
                 try

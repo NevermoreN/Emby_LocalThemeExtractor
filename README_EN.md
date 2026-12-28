@@ -96,7 +96,7 @@ Failure records are persisted as `lte-failures.json` under Emby's configured Dat
 | 6+ times | Enter a 7-day cooldown, then retry on the next task run. A changed media path allows an immediate retry |
 | Success | Clear failure record |
 
-Delete `lte-failures.json` to reset all failure records. Back it up first when diagnosing production failures.
+Legacy records without a timestamp are treated as expired on the first upgraded run so they can be retried. Delete `lte-failures.json` to reset all failure records. Back it up first when diagnosing production failures.
 
 ## Building
 

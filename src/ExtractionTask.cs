@@ -288,7 +288,13 @@ namespace LocalThemeExtractor
             {
                 FfmpegHelper.MediaProbeResult probe = await GetMediaProbeAsync(mediaUrl, ct);
                 double? totalDur = probe?.DurationSeconds;
-                if (totalDur == null || totalDur < 60) { MarkSkipped(); return; }
+                if (totalDur == null)
+                {
+                    int count = RecordFailure(tracker, key, "probe", GetSourceIdentity(ep.Path));
+                    _logger.Warn("[LTE] 电视剧兜底探测失败（第{0}次）：{1}", count, ep.SeriesName);
+                    return;
+                }
+                if (totalDur < 60) { MarkSkipped(); return; }
                 var tailRange = GetTailRange(totalDur.Value, 30, 5);
                 startSec = tailRange.Item1;
                 endSec   = tailRange.Item2;
@@ -378,7 +384,13 @@ namespace LocalThemeExtractor
 
             FfmpegHelper.MediaProbeResult probe = await GetMediaProbeAsync(mediaUrl, ct);
             double? totalDur = probe?.DurationSeconds;
-            if (totalDur == null || totalDur < config.MovieMinCreditsSeconds + 60) { MarkSkipped(); return; }
+            if (totalDur == null)
+            {
+                int count = RecordFailure(tracker, key, "probe", GetSourceIdentity(ep.Path));
+                _logger.Warn("[LTE] 电视剧片尾探测失败（第{0}次）：{1}", count, ep.SeriesName);
+                return;
+            }
+            if (totalDur < config.MovieMinCreditsSeconds + 60) { MarkSkipped(); return; }
 
             int audioIndex = probe.AudioIndex;
 
@@ -490,7 +502,13 @@ namespace LocalThemeExtractor
 
             FfmpegHelper.MediaProbeResult probe = await GetMediaProbeAsync(mediaUrl, ct);
             double? totalDur = probe?.DurationSeconds;
-            if (totalDur == null || totalDur < config.MovieMinCreditsSeconds + 60) { MarkSkipped(); return; }
+            if (totalDur == null)
+            {
+                int count = RecordFailure(tracker, key, "probe", GetSourceIdentity(movie.Path));
+                _logger.Warn("[LTE] 电影探测失败（第{0}次）：{1}", count, movie.Name);
+                return;
+            }
+            if (totalDur < config.MovieMinCreditsSeconds + 60) { MarkSkipped(); return; }
 
             int audioIndex = probe.AudioIndex;
 
