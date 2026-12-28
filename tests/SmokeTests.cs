@@ -573,10 +573,8 @@ INSERT INTO Chapters3 (ItemId, StartPositionTicks, MarkerType) VALUES
             File.WriteAllText(filePath, "{\"key\":\"movie:legacy\",\"count\":6}\n");
             var tracker = new FailureTracker(3, dataPath);
 
-            // Legacy records have no timestamp, so the first post-upgrade run
-            // treats them as expired instead of extending the cooldown forever.
-            Assert.False(tracker.IsBlacklisted("movie:legacy"));
-            Assert.Equal(7, tracker.RecordFailure("movie:legacy"));
+            // Legacy records receive a fresh cooldown timestamp during migration.
+            Assert.True(tracker.IsBlacklisted("movie:legacy"));
             Assert.Equal(1, tracker.ResetAll());
             Assert.False(tracker.IsBlacklisted("movie:legacy"));
         }
@@ -587,18 +585,21 @@ INSERT INTO Chapters3 (ItemId, StartPositionTicks, MarkerType) VALUES
     }
 
     [Fact]
-    public void FailureTrackerTreatsMigratedLegacyTimestampAsExpired()
+    public void FailureTrackerMigratesLegacyTimestampAndExpiresAfterCooldown()
     {
         string dataPath = Path.Combine(Path.GetTempPath(), "lte-legacy-timestamp-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(dataPath);
         string filePath = Path.Combine(dataPath, "lte-failures.json");
+        DateTime now = new DateTime(2026, 12, 28, 0, 0, 0, DateTimeKind.Utc);
         try
         {
             File.WriteAllText(filePath,
                 "[{\"key\":\"movie:legacy-time\",\"count\":6,\"lastFailureUtc\":\"2026-12-28T00:00:00.0000000Z\",\"errorCategory\":\"legacy\"}]");
-            var tracker = new FailureTracker(3, dataPath);
+            var tracker = new FailureTracker(3, dataPath, TimeSpan.FromHours(1), () => now);
 
-            Assert.False(tracker.IsBlacklisted("movie:legacy-time"));
+            Assert.True(tracker.IsBlacklisted("movie:legacy-time"));
+            var reloaded = new FailureTracker(3, dataPath, TimeSpan.FromHours(1), () => now.AddHours(2));
+            Assert.False(reloaded.IsBlacklisted("movie:legacy-time"));
         }
         finally
         {

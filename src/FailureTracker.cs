@@ -29,6 +29,7 @@ namespace LocalThemeExtractor
         private readonly ConcurrentDictionary<string, FailureEntry> _failures;
         private readonly object _saveLock = new object();
         private readonly object _persistenceLock;
+        private bool _migrationPending;
         private static readonly ConcurrentDictionary<string, object> PersistenceLocks =
             new ConcurrentDictionary<string, object>(StringComparer.OrdinalIgnoreCase);
 
@@ -51,6 +52,7 @@ namespace LocalThemeExtractor
             catch { lockKey = _filePath; }
             _persistenceLock = PersistenceLocks.GetOrAdd(lockKey, _ => new object());
             _failures = Load();
+            if (_migrationPending) PersistMigration();
         }
 
         /// <summary>
@@ -207,7 +209,11 @@ namespace LocalThemeExtractor
                     bool isLegacy = string.IsNullOrEmpty(errorCategory)
                         || string.Equals(errorCategory, "legacy", StringComparison.OrdinalIgnoreCase);
                     if (!hasValidTimestamp || isLegacy)
-                        lastFailure = _utcNow().Subtract(_blacklistCooldown);
+                    {
+                        lastFailure = _utcNow();
+                        errorCategory = "legacy-migrated";
+                        _migrationPending = true;
+                    }
 
                     result[key] = new FailureEntry
                     {
@@ -254,6 +260,28 @@ namespace LocalThemeExtractor
                 }
             }
             return changed;
+        }
+
+        private void PersistMigration()
+        {
+            lock (_persistenceLock)
+            {
+                FileStream fileLock = null;
+                try
+                {
+                    fileLock = AcquireFileLock();
+                    SaveLocked();
+                    _migrationPending = false;
+                }
+                catch (Exception ex)
+                {
+                    Warn("无法保存失败记录迁移结果: " + ex.Message);
+                }
+                finally
+                {
+                    if (fileLock != null) fileLock.Dispose();
+                }
+            }
         }
 
         private FileStream AcquireFileLock()

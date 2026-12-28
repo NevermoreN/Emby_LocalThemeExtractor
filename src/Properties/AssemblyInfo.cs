@@ -12,6 +12,6 @@ using System.Runtime.Versioning;
 [assembly: AssemblyCopyright("")]
 [assembly: AssemblyTrademark("")]
 [assembly: ComVisible(false)]
-[assembly: AssemblyFileVersion("1.5.3.0")]
-[assembly: AssemblyVersion("1.5.3.0")]
+[assembly: AssemblyFileVersion("1.5.4.0")]
+[assembly: AssemblyVersion("1.5.4.0")]
 [assembly: InternalsVisibleTo("LocalThemeExtractor.Tests")]
