@@ -36,6 +36,22 @@ public class SmokeTests
     }
 
     [Fact]
+    public void FfmpegLogSanitizerRedactsUrlCredentials()
+    {
+        MethodInfo sanitizer = typeof(FfmpegHelper).GetMethod(
+            "SafeLogValue", BindingFlags.Static | BindingFlags.NonPublic)!;
+
+        string value = (string)sanitizer.Invoke(
+            null,
+            new object?[] { "https://user:s3cr3t@example.test/video?token=abc123&password=pw" })!;
+
+        Assert.DoesNotContain("s3cr3t", value);
+        Assert.DoesNotContain("abc123", value);
+        Assert.DoesNotContain("pw", value);
+        Assert.Contains("<redacted>", value);
+    }
+
+    [Fact]
     public async Task ProbeFallsBackToFfmpegWhenDurationIsMissing()
     {
         if (OperatingSystem.IsWindows())
@@ -470,6 +486,120 @@ INSERT INTO Chapters3 (ItemId, StartPositionTicks, MarkerType) VALUES
 
             var reloaded = new FailureTracker(3, dataPath);
             Assert.True(reloaded.IsBlacklisted("movie:concurrent"));
+        }
+        finally
+        {
+            if (Directory.Exists(dataPath)) Directory.Delete(dataPath, true);
+        }
+    }
+
+    [Fact]
+    public void FailureTrackerMergesUpdatesFromSeparateInstances()
+    {
+        string dataPath = Path.Combine(Path.GetTempPath(), "lte-concurrent-instances-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var first = new FailureTracker(3, dataPath);
+            var second = new FailureTracker(3, dataPath);
+            Parallel.Invoke(
+                () => { for (int i = 0; i < 8; i++) first.RecordFailure("movie:first"); },
+                () => { for (int i = 0; i < 8; i++) second.RecordFailure("movie:second"); });
+
+            var reloaded = new FailureTracker(3, dataPath);
+            Assert.True(reloaded.IsBlacklisted("movie:first"));
+            Assert.True(reloaded.IsBlacklisted("movie:second"));
+        }
+        finally
+        {
+            if (Directory.Exists(dataPath)) Directory.Delete(dataPath, true);
+        }
+    }
+
+    [Fact]
+    public void FailureTrackerReleasesBlacklistAfterCooldown()
+    {
+        string dataPath = Path.Combine(Path.GetTempPath(), "lte-cooldown-" + Guid.NewGuid().ToString("N"));
+        DateTime now = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        try
+        {
+            var tracker = new FailureTracker(
+                3,
+                dataPath,
+                TimeSpan.FromHours(1),
+                () => now);
+
+            for (int i = 0; i < 6; i++)
+                tracker.RecordFailure("movie:cooldown", "extract", "/media/a.mkv");
+
+            Assert.True(tracker.IsBlacklisted("movie:cooldown", "/media/a.mkv"));
+            now = now.AddHours(1).AddSeconds(1);
+            Assert.False(tracker.IsBlacklisted("movie:cooldown", "/media/a.mkv"));
+        }
+        finally
+        {
+            if (Directory.Exists(dataPath)) Directory.Delete(dataPath, true);
+        }
+    }
+
+    [Fact]
+    public void FailureTrackerResetsCountWhenSourceIdentityChanges()
+    {
+        string dataPath = Path.Combine(Path.GetTempPath(), "lte-source-change-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            var tracker = new FailureTracker(3, dataPath);
+            for (int i = 0; i < 6; i++)
+                tracker.RecordFailure("movie:source", "extract", "/media/old.mkv");
+
+            Assert.True(tracker.IsBlacklisted("movie:source", "/media/old.mkv"));
+            Assert.False(tracker.IsBlacklisted("movie:source", "/media/new.mkv"));
+            Assert.Equal(1, tracker.RecordFailure("movie:source", "probe", "/media/new.mkv"));
+            Assert.False(tracker.ShouldFallbackExtract("movie:source", "/media/new.mkv"));
+        }
+        finally
+        {
+            if (Directory.Exists(dataPath)) Directory.Delete(dataPath, true);
+        }
+    }
+
+    [Fact]
+    public void FailureTrackerReadsLegacyLineFormatAndCanResetAll()
+    {
+        string dataPath = Path.Combine(Path.GetTempPath(), "lte-legacy-failures-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dataPath);
+        string filePath = Path.Combine(dataPath, "lte-failures.json");
+        try
+        {
+            File.WriteAllText(filePath, "{\"key\":\"movie:legacy\",\"count\":6}\n");
+            var tracker = new FailureTracker(3, dataPath);
+
+            Assert.True(tracker.IsBlacklisted("movie:legacy"));
+            Assert.Equal(1, tracker.ResetAll());
+            Assert.False(tracker.IsBlacklisted("movie:legacy"));
+        }
+        finally
+        {
+            if (Directory.Exists(dataPath)) Directory.Delete(dataPath, true);
+        }
+    }
+
+    [Fact]
+    public void FailureTrackerPersistsSourcePathsContainingBraces()
+    {
+        string dataPath = Path.Combine(Path.GetTempPath(), "lte-braced-source-" + Guid.NewGuid().ToString("N"));
+        try
+        {
+            const string source = "/media/series {tmdb-123}/episode.mkv";
+            var tracker = new FailureTracker(3, dataPath);
+            tracker.RecordFailure("tv:braced", "probe", source);
+
+            var reloaded = new FailureTracker(3, dataPath);
+            for (int i = 0; i < 5; i++)
+                reloaded.RecordFailure("tv:braced", "probe", source);
+
+            Assert.True(reloaded.IsBlacklisted("tv:braced", source));
+            Assert.False(reloaded.IsBlacklisted("tv:braced", "/media/series {tmdb-456}/episode.mkv"));
+            Assert.DoesNotContain(source, File.ReadAllText(Path.Combine(dataPath, "lte-failures.json")));
         }
         finally
         {

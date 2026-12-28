@@ -236,7 +236,7 @@ namespace LocalThemeExtractor
                 "-nostdin -ss {0:F3} -i {1} -t {2:F3} -map 0:a:{4} -acodec libmp3lame -ab {3}k -ar 48000 -f mp3 -y pipe:1",
                 startSec, QuoteArgument(sourceUrl), duration, bitrateKbps, aIdx);
 
-            logger.Info("[LTE] ffmpeg pipe extract: {0}s-{1}s from {2}", startSec, endSec, sourceUrl);
+            logger.Info("[LTE] ffmpeg pipe extract: {0}s-{1}s from {2}", startSec, endSec, SafeLogValue(sourceUrl));
             return await RunFfmpegPipeAsync(args, logger, ct);
         }
 
@@ -287,7 +287,7 @@ namespace LocalThemeExtractor
                 startSec, QuoteArgument(sourceUrl), duration, bitrateKbps, aIdx,
                 QuoteArgument(outputPath));
 
-            logger.Info("[LTE] ffmpeg file extract: {0}s-{1}s from {2}", startSec, endSec, sourceUrl);
+            logger.Info("[LTE] ffmpeg file extract: {0}s-{1}s from {2}", startSec, endSec, SafeLogValue(sourceUrl));
             string stderr;
             try
             {
@@ -348,7 +348,7 @@ namespace LocalThemeExtractor
                 "-nostdin -ss {0:F0} -i {1} -map 0:a:{2} -af \"silencedetect=noise=-35dB:d=1.5\" -f null -",
                 scanStart, QuoteArgument(sourceUrl), aIdx);
 
-            logger.Info("[LTE] silencedetect (audio only, last {0}s): {1}", lookbackSec, sourceUrl);
+            logger.Info("[LTE] silencedetect (audio only, last {0}s): {1}", lookbackSec, SafeLogValue(sourceUrl));
 
             string stderr = await RunFfmpegCaptureStderrAsync(args, logger, ct);
             if (stderr == null) return null;
@@ -402,7 +402,7 @@ namespace LocalThemeExtractor
                 "-nostdin {0}-ss {1:F0} -i {2} -vf \"blackdetect=d=0.5:pix_th=0.10\" -an -f null -",
                 hwArg, scanStart, QuoteArgument(sourceUrl));
 
-            logger.Info("[LTE] blackdetect (video, last {0}s): {1}", lookbackSec, sourceUrl);
+            logger.Info("[LTE] blackdetect (video, last {0}s): {1}", lookbackSec, SafeLogValue(sourceUrl));
 
             string stderr = await RunFfmpegCaptureStderrAsync(args, logger, ct);
             if (stderr == null) return null;
@@ -481,8 +481,9 @@ namespace LocalThemeExtractor
 
                     if (proc.ExitCode != 0)
                     {
-                        string errTail = err.Length > 500 ? err.Substring(err.Length - 500) : err;
-                        logger.Warn("[LTE] ffmpeg pipe exit {0}: {1}", proc.ExitCode, errTail);
+                        string safeErr = SafeLogValue(err);
+                        string errTail = safeErr.Length > 500 ? safeErr.Substring(safeErr.Length - 500) : safeErr;
+                        logger.Warn("[LTE] ffmpeg pipe exit {0}: {1}", proc.ExitCode, SafeLogValue(errTail));
                         return null;
                     }
 
@@ -694,6 +695,21 @@ namespace LocalThemeExtractor
             }
 
             return psi;
+        }
+
+        private static string SafeLogValue(string value)
+        {
+            if (string.IsNullOrEmpty(value)) return value;
+            string sanitized = Regex.Replace(
+                value,
+                "([?&](?:api_key|apikey|token|access_token|auth_token|x-emby-token|password|passwd|pass|pwd|secret|client_secret)=)[^&\\s]+",
+                "$1<redacted>",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
+            return Regex.Replace(
+                sanitized,
+                "([a-z][a-z0-9+.-]*://)[^/@\\s]+:[^/@\\s]+@",
+                "$1<redacted>@",
+                RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         }
 
         private static async Task<bool> WaitForExitAsync(Process proc, int timeoutMs, CancellationToken ct)

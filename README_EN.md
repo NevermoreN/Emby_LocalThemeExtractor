@@ -10,7 +10,7 @@ An Emby plugin that extracts theme songs from local media files using ffmpeg —
 - **TV Credits Fallback**: For shows without intro markers, automatically detects ending credits and extracts ending music
 - **Movie Credits Extraction**: Uses audio silence detection and video black-frame detection to locate credits and extract ending music
 - **Fixed Window Fallback**: For movies with no detectable black frames or silence, optionally extracts the last N seconds
-- **3-Tier Failure Strategy**: 1-2 failures → normal retry → 3-5 failures → extract last 30s → 6+ failures → permanently skip
+- **3-Tier Failure Strategy**: 1-2 failures → normal retry → 3-5 failures → extract last 30s → 6+ failures → enter a cooldown and retry on the next task run after it expires
 
 ## Highlights
 
@@ -20,7 +20,7 @@ An Emby plugin that extracts theme songs from local media files using ffmpeg —
 - **3-Tier Detection**: silencedetect (~2MB) → blackdetect (~200MB) → fixed window (0 extra I/O)
 - **GPU Acceleration**: blackdetect supports nvdec / vaapi / videotoolbox / dxva2
 - **Read-Only FS Aware**: Automatically detects and skips read-only mount points, avoiding wasted detection bandwidth
-- **Persistent Failure Tracking**: Failure counts are saved as `lte-failures.json` under Emby's configured DataPath and preserved across task runs
+- **Persistent Failure Tracking**: Failure counts are saved as `lte-failures.json` under Emby's configured DataPath and preserved across task runs. Items at the retry limit enter a 7-day cooldown and are retried on the next task run after it expires
 - **STRM File Support**: Automatically resolves strm files to actual media paths
 - **Multi-Library Selection**: GenericEdit UI with multi-select library picker
 - **Post-Run Library Scan**: Automatically triggers a library scan when new theme.mp3 files were written, so Emby registers them immediately (no scan on empty runs)
@@ -93,10 +93,10 @@ Failure records are persisted as `lte-failures.json` under Emby's configured Dat
 |--------------|----------|
 | 1-2 times | Normal retry on next run (full detection) |
 | 3-5 times | Skip detection, extract last 30 seconds directly |
-| 6+ times | Permanently skip (source file likely broken) |
+| 6+ times | Enter a 7-day cooldown, then retry on the next task run. A changed media path allows an immediate retry |
 | Success | Clear failure record |
 
-Delete `lte-failures.json` to reset all failure records.
+Delete `lte-failures.json` to reset all failure records. Back it up first when diagnosing production failures.
 
 ## Building
 

@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Threading;
 using System.Threading.Tasks;
@@ -27,9 +28,17 @@ namespace LocalThemeExtractor
         private readonly ConcurrentDictionary<string, bool> _writableCache = new ConcurrentDictionary<string, bool>();
         private readonly ConcurrentDictionary<string, Task<FfmpegHelper.MediaProbeResult>> _probeCache =
             new ConcurrentDictionary<string, Task<FfmpegHelper.MediaProbeResult>>();
+        private static readonly SemaphoreSlim RunGate = new SemaphoreSlim(1, 1);
 
         // 本次运行实际写出的 theme.mp3 数量（跳过/已存在不计）。只有 > 0 时才触发媒体库扫描。
         private int _created;
+        private int _processed;
+        private int _succeeded;
+        private int _failed;
+        private int _skippedExisting;
+        private int _skippedBlacklist;
+        private int _skipped;
+        private int _nonFatalErrors;
 
         public ExtractionTask(ILogManager logManager, ILibraryManager libraryManager, IApplicationPaths applicationPaths)
         {
@@ -49,22 +58,64 @@ namespace LocalThemeExtractor
 
         public async Task Execute(CancellationToken cancellationToken, IProgress<double> progress)
         {
+            Stopwatch stopwatch = Stopwatch.StartNew();
+            string status = "Completed";
+            bool gateAcquired = false;
             try
             {
+                await RunGate.WaitAsync(cancellationToken);
+                gateAcquired = true;
+                _created = 0;
+                _processed = 0;
+                _succeeded = 0;
+                _failed = 0;
+                _skippedExisting = 0;
+                _skippedBlacklist = 0;
+                _skipped = 0;
+                _nonFatalErrors = 0;
                 await ExecuteCore(cancellationToken, progress);
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
+                status = "Cancelled";
                 _logger.Info("[LTE] 任务已取消");
                 throw;
             }
             catch (System.IO.FileNotFoundException ex)
             {
+                status = "Failed";
                 _logger.Error("[LTE] 缺少依赖: {0}。这通常由其他插件引起，不影响本插件功能。请检查 Emby 安装完整性。", ex.FileName ?? ex.Message);
+                throw;
             }
             catch (Exception ex)
             {
+                status = "Failed";
                 _logger.ErrorException("[LTE] 任务异常终止", ex);
+                throw;
+            }
+            finally
+            {
+                if (status == "Completed" && Volatile.Read(ref _nonFatalErrors) != 0)
+                    status = "CompletedWithErrors";
+                stopwatch.Stop();
+                try
+                {
+                    _logger.Info(
+                        "[LTE] 任务汇总。状态={0} 耗时={1:F1}s 处理={2} 成功={3} 失败={4} 已存在={5} 冷却跳过={6} 其他跳过={7} 写出={8}",
+                        status,
+                        stopwatch.Elapsed.TotalSeconds,
+                        gateAcquired ? _processed : 0,
+                        gateAcquired ? _succeeded : 0,
+                        gateAcquired ? _failed : 0,
+                        gateAcquired ? _skippedExisting : 0,
+                        gateAcquired ? _skippedBlacklist : 0,
+                        gateAcquired ? _skipped : 0,
+                        gateAcquired ? _created : 0);
+                }
+                finally
+                {
+                    if (gateAcquired) RunGate.Release();
+                }
             }
         }
 
@@ -82,15 +133,19 @@ namespace LocalThemeExtractor
 
             if (!string.IsNullOrWhiteSpace(config.LibraryScope) && enabledLibs != null && enabledLibs.Count == 0)
             {
+                MarkNonFatalError();
                 _logger.Warn("[LTE] 媒体库范围配置无法解析，已停止本次任务以避免扩大处理范围：{0}", config.LibraryScope);
+                progress.Report(100);
                 return;
             }
 
-            var tracker = new FailureTracker(3, _dataPath);
+            var tracker = new FailureTracker(
+                3,
+                _dataPath,
+                warn: message => _logger.Warn("[LTE] {0}", message));
 
             _writableCache.Clear();
             _probeCache.Clear();
-            _created = 0;
 
             _logger.Info("[LTE] 任务开始。线程={0}，媒体库={1}",
                 config.MaxParallelism,
@@ -139,6 +194,7 @@ namespace LocalThemeExtractor
                 }
                 catch (Exception ex)
                 {
+                    MarkNonFatalError();
                     // 文件已经写好了，扫描失败不影响成果，手动扫一次即可
                     _logger.Error("[LTE] 媒体库扫描失败（文件已写入，手动扫描一次即可）：{0}", ex.Message);
                 }
@@ -182,12 +238,13 @@ namespace LocalThemeExtractor
             foreach (var item in seriesList)
             {
                 string key = "tv:" + item.Item1.SeriesItemId;
-                if (tracker.IsBlacklisted(key)) { skippedBlacklist++; continue; }
+                if (tracker.IsBlacklisted(key, GetSourceIdentity(item.Item1.Path))) { skippedBlacklist++; continue; }
                 string seriesDir = GetSeriesDir(item.Item1);
-                if (string.IsNullOrEmpty(seriesDir)) continue;
+                if (string.IsNullOrEmpty(seriesDir)) { MarkSkipped(); continue; }
                 string themeFile = Path.Combine(seriesDir, "theme.mp3");
                 if (!config.OverwriteExisting && File.Exists(themeFile))
                 {
+                    Interlocked.Increment(ref _skippedExisting);
                     tracker.RecordSuccess(key);
                     continue;
                 }
@@ -195,11 +252,17 @@ namespace LocalThemeExtractor
             }
 
             if (skippedBlacklist > 0)
+            {
+                Interlocked.Add(ref _skippedBlacklist, skippedBlacklist);
                 _logger.Info("[LTE] 电视剧：{0} 个系列因多次失败已跳过", skippedBlacklist);
+            }
             _logger.Info("[LTE] 电视剧：待处理 {0} 个系列", pending.Count);
             await RunParallel(pending, config,
                 async (item, cfg, tok) => { await ProcessOneTvSeries(item.Item1, item.Item2, cfg, tracker, tok); },
-                progress, pctFrom, pctTo, ct);
+                progress, pctFrom, pctTo, ct,
+                tracker,
+                item => "tv:" + item.Item1.SeriesItemId,
+                item => GetSourceIdentity(item.Item1.Path));
 
             return allSeriesWithIntro;
         }
@@ -210,22 +273,22 @@ namespace LocalThemeExtractor
         {
             string key = "tv:" + ep.SeriesItemId;
             string seriesDir = GetSeriesDir(ep);
-            if (string.IsNullOrEmpty(seriesDir)) return;
-            if (!IsDirectoryWritable(seriesDir)) return;
+            if (string.IsNullOrEmpty(seriesDir)) { MarkSkipped(); return; }
+            if (!IsDirectoryWritable(seriesDir)) { MarkSkipped(); return; }
 
             string mediaUrl = StrmHelper.ResolveMediaUrl(ep.Path);
-            if (string.IsNullOrEmpty(mediaUrl)) return;
+            if (string.IsNullOrEmpty(mediaUrl)) { MarkSkipped(); return; }
 
             string outputPath = Path.Combine(seriesDir, "theme.mp3");
             double startSec = marker.StartSec;
             double endSec   = marker.EndSec;
 
             // 3+ failures: skip markers, extract last 30s as fallback
-            if (tracker.ShouldFallbackExtract(key))
+            if (tracker.ShouldFallbackExtract(key, GetSourceIdentity(ep.Path)))
             {
                 FfmpegHelper.MediaProbeResult probe = await GetMediaProbeAsync(mediaUrl, ct);
                 double? totalDur = probe?.DurationSeconds;
-                if (totalDur == null || totalDur < 60) return;
+                if (totalDur == null || totalDur < 60) { MarkSkipped(); return; }
                 var tailRange = GetTailRange(totalDur.Value, 30, 5);
                 startSec = tailRange.Item1;
                 endSec   = tailRange.Item2;
@@ -253,7 +316,7 @@ namespace LocalThemeExtractor
             }
             else
             {
-                int count = tracker.RecordFailure(key);
+                int count = RecordFailure(tracker, key, "extract", GetSourceIdentity(ep.Path));
                 _logger.Warn("[LTE] 电视剧提取失败（第{0}次）：{1}", count, ep.SeriesName);
             }
         }
@@ -274,12 +337,13 @@ namespace LocalThemeExtractor
             foreach (var ep in episodes)
             {
                 string key = "tvfb:" + ep.SeriesItemId;
-                if (tracker.IsBlacklisted(key)) { skippedBlacklist++; continue; }
+                if (tracker.IsBlacklisted(key, GetSourceIdentity(ep.Path))) { skippedBlacklist++; continue; }
                 string seriesDir = GetSeriesDir(ep);
-                if (string.IsNullOrEmpty(seriesDir)) continue;
+                if (string.IsNullOrEmpty(seriesDir)) { MarkSkipped(); continue; }
                 string themeFile = Path.Combine(seriesDir, "theme.mp3");
                 if (!config.OverwriteExisting && File.Exists(themeFile))
                 {
+                    Interlocked.Increment(ref _skippedExisting);
                     tracker.RecordSuccess(key);
                     continue;
                 }
@@ -287,11 +351,17 @@ namespace LocalThemeExtractor
             }
 
             if (skippedBlacklist > 0)
+            {
+                Interlocked.Add(ref _skippedBlacklist, skippedBlacklist);
                 _logger.Info("[LTE] 电视剧片尾回退：{0} 个系列因多次失败已跳过", skippedBlacklist);
+            }
             _logger.Info("[LTE] 电视剧片尾回退：待处理 {0} 个系列", pending.Count);
             await RunParallel(pending, config,
                 async (ep, cfg, tok) => { await ProcessOneTvSeriesFallback(ep, cfg, tracker, tok); },
-                progress, pctFrom, pctTo, ct);
+                progress, pctFrom, pctTo, ct,
+                tracker,
+                ep => "tvfb:" + ep.SeriesItemId,
+                ep => GetSourceIdentity(ep.Path));
         }
 
         private async Task ProcessOneTvSeriesFallback(
@@ -300,15 +370,15 @@ namespace LocalThemeExtractor
         {
             string key = "tvfb:" + ep.SeriesItemId;
             string seriesDir = GetSeriesDir(ep);
-            if (string.IsNullOrEmpty(seriesDir)) return;
-            if (!IsDirectoryWritable(seriesDir)) return;
+            if (string.IsNullOrEmpty(seriesDir)) { MarkSkipped(); return; }
+            if (!IsDirectoryWritable(seriesDir)) { MarkSkipped(); return; }
 
             string mediaUrl = StrmHelper.ResolveMediaUrl(ep.Path);
-            if (string.IsNullOrEmpty(mediaUrl)) return;
+            if (string.IsNullOrEmpty(mediaUrl)) { MarkSkipped(); return; }
 
             FfmpegHelper.MediaProbeResult probe = await GetMediaProbeAsync(mediaUrl, ct);
             double? totalDur = probe?.DurationSeconds;
-            if (totalDur == null || totalDur < config.MovieMinCreditsSeconds + 60) return;
+            if (totalDur == null || totalDur < config.MovieMinCreditsSeconds + 60) { MarkSkipped(); return; }
 
             int audioIndex = probe.AudioIndex;
 
@@ -316,7 +386,7 @@ namespace LocalThemeExtractor
             double extractStart, extractEnd;
 
             // 3+ failures: skip detection, extract last 30s
-            if (tracker.ShouldFallbackExtract(key))
+            if (tracker.ShouldFallbackExtract(key, GetSourceIdentity(ep.Path)))
             {
                 var tailRange = GetTailRange(totalDur.Value, 30, 5);
                 extractStart = tailRange.Item1;
@@ -332,7 +402,7 @@ namespace LocalThemeExtractor
 
                 if (range == null)
                 {
-                    int count = tracker.RecordFailure(key);
+                    int count = RecordFailure(tracker, key, "detection", GetSourceIdentity(ep.Path));
                     _logger.Info("[LTE] 回退：未检测到片尾起点（第{0}次）：{1}", count, ep.SeriesName);
                     return;
                 }
@@ -358,7 +428,7 @@ namespace LocalThemeExtractor
             }
             else
             {
-                int count = tracker.RecordFailure(key);
+                int count = RecordFailure(tracker, key, "extract", GetSourceIdentity(ep.Path));
                 _logger.Warn("[LTE] 电视剧片尾回退失败（第{0}次）：{1}", count, ep.SeriesName);
             }
         }
@@ -377,14 +447,15 @@ namespace LocalThemeExtractor
             int skippedBlacklist = 0;
             foreach (var movie in movies)
             {
-                if (string.IsNullOrEmpty(movie.Path)) continue;
+                if (string.IsNullOrEmpty(movie.Path)) { MarkSkipped(); continue; }
                 string key = "movie:" + movie.ItemId;
-                if (tracker.IsBlacklisted(key)) { skippedBlacklist++; continue; }
+                if (tracker.IsBlacklisted(key, GetSourceIdentity(movie.Path))) { skippedBlacklist++; continue; }
                 string dir = GetMovieDir(movie.Path);
-                if (string.IsNullOrEmpty(dir)) continue;
+                if (string.IsNullOrEmpty(dir)) { MarkSkipped(); continue; }
                 string themeFile = Path.Combine(dir, "theme.mp3");
                 if (!config.OverwriteExisting && File.Exists(themeFile))
                 {
+                    Interlocked.Increment(ref _skippedExisting);
                     tracker.RecordSuccess(key);
                     continue;
                 }
@@ -392,11 +463,17 @@ namespace LocalThemeExtractor
             }
 
             if (skippedBlacklist > 0)
+            {
+                Interlocked.Add(ref _skippedBlacklist, skippedBlacklist);
                 _logger.Info("[LTE] 电影：{0} 部因多次失败已跳过", skippedBlacklist);
+            }
             _logger.Info("[LTE] 电影：待处理 {0} 部", pending.Count);
             await RunParallel(pending, config,
                 async (movie, cfg, tok) => { await ProcessOneMovie(movie, cfg, tracker, tok); },
-                progress, pctFrom, pctTo, ct);
+                progress, pctFrom, pctTo, ct,
+                tracker,
+                movie => "movie:" + movie.ItemId,
+                movie => GetSourceIdentity(movie.Path));
         }
 
         private async Task ProcessOneMovie(
@@ -405,15 +482,15 @@ namespace LocalThemeExtractor
         {
             string key = "movie:" + movie.ItemId;
             string mediaUrl = StrmHelper.ResolveMediaUrl(movie.Path);
-            if (string.IsNullOrEmpty(mediaUrl)) return;
+            if (string.IsNullOrEmpty(mediaUrl)) { MarkSkipped(); return; }
 
             string movieDir = GetMovieDir(movie.Path);
-            if (!IsDirectoryWritable(movieDir)) return;
+            if (!IsDirectoryWritable(movieDir)) { MarkSkipped(); return; }
             string outputPath = Path.Combine(movieDir, "theme.mp3");
 
             FfmpegHelper.MediaProbeResult probe = await GetMediaProbeAsync(mediaUrl, ct);
             double? totalDur = probe?.DurationSeconds;
-            if (totalDur == null || totalDur < config.MovieMinCreditsSeconds + 60) return;
+            if (totalDur == null || totalDur < config.MovieMinCreditsSeconds + 60) { MarkSkipped(); return; }
 
             int audioIndex = probe.AudioIndex;
 
@@ -421,7 +498,7 @@ namespace LocalThemeExtractor
             double extractStart, extractEnd;
 
             // 3+ failures: skip detection, extract last 30s
-            if (tracker.ShouldFallbackExtract(key))
+            if (tracker.ShouldFallbackExtract(key, GetSourceIdentity(movie.Path)))
             {
                 var tailRange = GetTailRange(totalDur.Value, 30, 5);
                 extractStart = tailRange.Item1;
@@ -438,14 +515,14 @@ namespace LocalThemeExtractor
 
                 if (range == null)
                 {
-                    int count = tracker.RecordFailure(key);
+                    int count = RecordFailure(tracker, key, "detection", GetSourceIdentity(movie.Path));
                     _logger.Info("[LTE] 电影：所有检测均无结果（第{0}次）：{1}", count, movie.Name);
                     return;
                 }
 
                 extractStart = range.Value.Item1;
                 extractEnd   = range.Value.Item2;
-                if (extractEnd - extractStart < 10) return;
+                if (extractEnd - extractStart < 10) { MarkSkipped(); return; }
 
                 _logger.Info("[LTE] 电影提取 [{0}] {1:F1}s-{2:F1}s", movie.Name, extractStart, extractEnd);
             }
@@ -462,7 +539,7 @@ namespace LocalThemeExtractor
             }
             else
             {
-                int count = tracker.RecordFailure(key);
+                int count = RecordFailure(tracker, key, "extract", GetSourceIdentity(movie.Path));
                 _logger.Warn("[LTE] 电影提取失败（第{0}次）：{1}", count, movie.Name);
             }
         }
@@ -557,6 +634,7 @@ namespace LocalThemeExtractor
 
                 // 计数放在这里而不是三个调用点，保证不会漏
                 Interlocked.Increment(ref _created);
+                Interlocked.Increment(ref _succeeded);
                 return true;
             }
             catch (OperationCanceledException)
@@ -653,7 +731,10 @@ namespace LocalThemeExtractor
             List<T> items, LteOptions config,
             Func<T, LteOptions, CancellationToken, Task> action,
             IProgress<double> progress, double pctFrom, double pctTo,
-            CancellationToken ct)
+            CancellationToken ct,
+            FailureTracker tracker = null,
+            Func<T, string> keySelector = null,
+            Func<T, string> sourceSelector = null)
         {
             if (items.Count == 0) { progress.Report(pctTo); return; }
 
@@ -680,10 +761,25 @@ namespace LocalThemeExtractor
                     }
                     catch (Exception ex)
                     {
-                        _logger.Warn("[LTE] 处理错误: {0}", ex.Message);
+                        MarkNonFatalError();
+                        if (tracker != null && keySelector != null)
+                        {
+                            int count = RecordFailure(
+                                tracker,
+                                keySelector(items[index]),
+                                "exception",
+                                sourceSelector == null ? null : sourceSelector(items[index]));
+                            _logger.Warn("[LTE] 处理错误（第{0}次）: {1}", count, ex.Message);
+                        }
+                        else
+                        {
+                            Interlocked.Increment(ref _failed);
+                            _logger.Warn("[LTE] 处理错误: {0}", ex.Message);
+                        }
                     }
                     finally
                     {
+                        Interlocked.Increment(ref _processed);
                         int d = Interlocked.Increment(ref done);
                         progress.Report(pctFrom + (pctTo - pctFrom) * d / items.Count);
                     }
@@ -697,6 +793,27 @@ namespace LocalThemeExtractor
                 workers.Add(WorkerAsync());
 
             await Task.WhenAll(workers);
+        }
+
+        private int RecordFailure(
+            FailureTracker tracker,
+            string key,
+            string errorCategory,
+            string sourceIdentity)
+        {
+            MarkNonFatalError();
+            Interlocked.Increment(ref _failed);
+            return tracker.RecordFailure(key, errorCategory, sourceIdentity);
+        }
+
+        private void MarkNonFatalError()
+        {
+            Interlocked.Exchange(ref _nonFatalErrors, 1);
+        }
+
+        private void MarkSkipped()
+        {
+            Interlocked.Increment(ref _skipped);
         }
 
         private static HashSet<string> ParseLibraryScope(string scope)
@@ -714,6 +831,11 @@ namespace LocalThemeExtractor
             // task fails in the same place as before instead of throwing in its
             // constructor.
             return "/config/data";
+        }
+
+        private static string GetSourceIdentity(string itemPath)
+        {
+            return itemPath;
         }
 
         private static string GetSeriesDir(LibraryDbHelper.EpisodeInfo ep)
