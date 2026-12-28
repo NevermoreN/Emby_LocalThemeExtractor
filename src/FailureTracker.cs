@@ -190,6 +190,7 @@ namespace LocalThemeExtractor
                     DateTime lastFailure = _utcNow();
                     bool hasValidTimestamp = false;
                     string timestamp = ReadJsonString(entry, "lastFailureUtc");
+                    string errorCategory = ReadJsonString(entry, "errorCategory");
                     if (!string.IsNullOrEmpty(timestamp))
                     {
                         DateTime parsed;
@@ -203,14 +204,16 @@ namespace LocalThemeExtractor
                             hasValidTimestamp = true;
                         }
                     }
-                    if (!hasValidTimestamp)
+                    bool isLegacy = string.IsNullOrEmpty(errorCategory)
+                        || string.Equals(errorCategory, "legacy", StringComparison.OrdinalIgnoreCase);
+                    if (!hasValidTimestamp || isLegacy)
                         lastFailure = _utcNow().Subtract(_blacklistCooldown);
 
                     result[key] = new FailureEntry
                     {
                         Count = int.Parse(countMatch.Groups[1].Value, CultureInfo.InvariantCulture),
                         LastFailureUtc = lastFailure,
-                        ErrorCategory = ReadJsonString(entry, "errorCategory") ?? "legacy",
+                        ErrorCategory = errorCategory ?? "legacy",
                         SourceIdentity = NormalizeSourceIdentity(ReadJsonString(entry, "sourceIdentity"))
                     };
                 }

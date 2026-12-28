@@ -587,6 +587,26 @@ INSERT INTO Chapters3 (ItemId, StartPositionTicks, MarkerType) VALUES
     }
 
     [Fact]
+    public void FailureTrackerTreatsMigratedLegacyTimestampAsExpired()
+    {
+        string dataPath = Path.Combine(Path.GetTempPath(), "lte-legacy-timestamp-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(dataPath);
+        string filePath = Path.Combine(dataPath, "lte-failures.json");
+        try
+        {
+            File.WriteAllText(filePath,
+                "[{\"key\":\"movie:legacy-time\",\"count\":6,\"lastFailureUtc\":\"2026-12-28T00:00:00.0000000Z\",\"errorCategory\":\"legacy\"}]");
+            var tracker = new FailureTracker(3, dataPath);
+
+            Assert.False(tracker.IsBlacklisted("movie:legacy-time"));
+        }
+        finally
+        {
+            if (Directory.Exists(dataPath)) Directory.Delete(dataPath, true);
+        }
+    }
+
+    [Fact]
     public void FailureTrackerPersistsSourcePathsContainingBraces()
     {
         string dataPath = Path.Combine(Path.GetTempPath(), "lte-braced-source-" + Guid.NewGuid().ToString("N"));
